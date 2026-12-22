@@ -29,7 +29,7 @@ import java.util.Collection;
  */
 public final class TlasManager {
 	private static final int FRAMES_IN_FLIGHT = 3;
-	private static final int MAX_INSTANCES = 4096;
+	static final int MAX_INSTANCES = 16384;
 	private static final double MAX_DISTANCE_SQ = 256.0 * 256.0;
 
 	private static final int INSTANCE_BUFFER_USAGE =
@@ -197,46 +197,54 @@ public final class TlasManager {
 
 		lights.begin();
 		int count = 0;
-		for (BlasManager.SectionBlas blas : blases) {
-			if (count >= MAX_INSTANCES) {
-				break;
+		// Disjoint distance tiers ensure nearby sections are always included before distant ones.
+		double[] tierMinSq = { -1.0, 64.0 * 64.0, 128.0 * 128.0 };
+		double[] tierMaxSq = { 64.0 * 64.0, 128.0 * 128.0, MAX_DISTANCE_SQ };
+		for (int tier = 0; tier < tierMaxSq.length && count < MAX_INSTANCES; tier++) {
+			double minSq = tierMinSq[tier];
+			double maxSq = tierMaxSq[tier];
+			for (BlasManager.SectionBlas blas : blases) {
+				if (count >= MAX_INSTANCES) {
+					break;
+				}
+				double dx = (blas.minBlockX + 8.0) - camPos.x;
+				double dy = (blas.minBlockY + 8.0) - camPos.y;
+				double dz = (blas.minBlockZ + 8.0) - camPos.z;
+				double distSq = dx * dx + dy * dy + dz * dz;
+				if (distSq <= minSq || distSq > maxSq) {
+					continue;
+				}
+
+				int offset = count * VkAccelerationStructureInstanceKHR.SIZEOF;
+				// VkTransformMatrixKHR (row-major 3x4 = 48 bytes)
+				instBytes.putFloat(offset, 1.0f);
+				instBytes.putFloat(offset + 4, 0.0f);
+				instBytes.putFloat(offset + 8, 0.0f);
+				instBytes.putFloat(offset + 12, (float) (blas.minBlockX - camPos.x));
+
+				instBytes.putFloat(offset + 16, 0.0f);
+				instBytes.putFloat(offset + 20, 1.0f);
+				instBytes.putFloat(offset + 24, 0.0f);
+				instBytes.putFloat(offset + 28, (float) (blas.minBlockY - camPos.y));
+
+				instBytes.putFloat(offset + 32, 0.0f);
+				instBytes.putFloat(offset + 36, 0.0f);
+				instBytes.putFloat(offset + 40, 1.0f);
+				instBytes.putFloat(offset + 44, (float) (blas.minBlockZ - camPos.z));
+
+				// instanceCustomIndex (24 bits) | mask (8 bits)
+				instBytes.putInt(offset + 48, (0xFF << 24) | (count & 0x00FFFFFF));
+				// instanceShaderBindingTableRecordOffset (24 bits) | flags (8 bits)
+				int flags = KHRAccelerationStructure.VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+				instBytes.putInt(offset + 52, (flags << 24));
+				// accelerationStructureReference (uint64_t)
+				instBytes.putLong(offset + 56, blas.deviceAddress);
+				// Record matching BDA to per-section QuadAttr buffer indexed by instanceCustomIndex.
+				if (distSq < 10000.0)
+					for (var lamp : blas.lamps) lights.add(attrAddrBytes, camPos, lamp);
+				attrAddrBytes.putLong(count * Long.BYTES, blas.quadAttrBuffer.deviceAddress);
+				count++;
 			}
-			double dx = (blas.minBlockX + 8.0) - camPos.x;
-			double dy = (blas.minBlockY + 8.0) - camPos.y;
-			double dz = (blas.minBlockZ + 8.0) - camPos.z;
-			if (dx * dx + dy * dy + dz * dz > MAX_DISTANCE_SQ) {
-				continue;
-			}
-
-			int offset = count * VkAccelerationStructureInstanceKHR.SIZEOF;
-			// VkTransformMatrixKHR (row-major 3x4 = 48 bytes)
-			instBytes.putFloat(offset, 1.0f);
-			instBytes.putFloat(offset + 4, 0.0f);
-			instBytes.putFloat(offset + 8, 0.0f);
-			instBytes.putFloat(offset + 12, (float) (blas.minBlockX - camPos.x));
-
-			instBytes.putFloat(offset + 16, 0.0f);
-			instBytes.putFloat(offset + 20, 1.0f);
-			instBytes.putFloat(offset + 24, 0.0f);
-			instBytes.putFloat(offset + 28, (float) (blas.minBlockY - camPos.y));
-
-			instBytes.putFloat(offset + 32, 0.0f);
-			instBytes.putFloat(offset + 36, 0.0f);
-			instBytes.putFloat(offset + 40, 1.0f);
-			instBytes.putFloat(offset + 44, (float) (blas.minBlockZ - camPos.z));
-
-			// instanceCustomIndex (24 bits) | mask (8 bits)
-			instBytes.putInt(offset + 48, (0xFF << 24) | (count & 0x00FFFFFF));
-			// instanceShaderBindingTableRecordOffset (24 bits) | flags (8 bits)
-			int flags = KHRAccelerationStructure.VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
-			instBytes.putInt(offset + 52, (flags << 24));
-			// accelerationStructureReference (uint64_t)
-			instBytes.putLong(offset + 56, blas.deviceAddress);
-			// Record matching BDA to per-section QuadAttr buffer indexed by instanceCustomIndex.
-			if (dx * dx + dy * dy + dz * dz < 10000)
-				for (var lamp : blas.lamps) lights.add(attrAddrBytes, camPos, lamp);
-			attrAddrBytes.putLong(count * Long.BYTES, blas.quadAttrBuffer.deviceAddress);
-			count++;
 		}
 
 		lastInstanceCount = count;

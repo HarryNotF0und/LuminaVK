@@ -1,6 +1,9 @@
 // LuminaRT sky.glsl and atmosphere.glsl adapted to the Vulkan sky-view table.
 // Camera and light directions are world-space. A negative phase selects vanilla sky.
 float sq(float v) { return v*v; }
+float weatherOvercast() { float w = uFrame.sunDirAndRain.w; return w < -1.0 ? clamp(-w - 1.0, 0.0, 1.0) : abs(w); }
+float weatherRain()     { return max(0.0, uFrame.sunDirAndRain.w); }
+float weatherSnow()     { float w = uFrame.sunDirAndRain.w; return w < -1.0 ? clamp(-w - 1.0, 0.0, 1.0) : 0.0; }
 float skyHash(vec3 p) {
     p = fract(p * vec3(.1031,.1030,.0973));
     p += dot(p, p.yxz + 33.33);
@@ -19,7 +22,7 @@ vec3 skyRadiance(vec3 d) {
     vec2 uv=vec2(acos(clamp(mu,-1.,1.))/PI, .5+.5*sqrt(asin(clamp(d.y,0.,1.))*2./PI));
     vec3 c=textureLod(uSky,(uv*127.+.5)/128.,0.).rgb;
     c*=mix(1.,.42,smoothstep(0.,.45,-d.y));
-    return mix(c,vec3(.82,.89,1.)*dot(c,vec3(.2126,.7152,.0722))*.65,uFrame.sunDirAndRain.w);
+    return mix(c,vec3(.82,.89,1.)*dot(c,vec3(.2126,.7152,.0722))*.65,weatherOvercast());
 }
 vec3 discLight(vec3 d) {
     vec3 sun=uFrame.sunDirAndRain.xyz, moon=uFrame.moonAndHeld.xyz;
@@ -38,7 +41,7 @@ vec3 discLight(vec3 d) {
         c+=vec3(.85,.9,1.)*2.5*albedo*(.03+.97*smoothstep(-.04,.08,side))*(1.-smoothstep(.94*rm,rm,m));
     }
     c+=vec3(.5,.6,.85)*.06*exp(-m*18.)*(.75+.25*cos(phase));
-    return c*(1.-uFrame.sunDirAndRain.w)*smoothstep(-.025,.01,d.y);
+    return c*(1.-weatherOvercast())*smoothstep(-.025,.01,d.y);
 }
 vec3 stars(vec3 d) {
     vec3 s=uFrame.sunDirAndRain.xyz;
@@ -72,7 +75,7 @@ const mat3 cloudRot=mat3(.8,0.,.6, .36,.8,-.48, -.48,.6,.64);
 float cloudShape(vec3 wp, float detail) {
     float h=(wp.y-256.)/70.;
     if(h<=0. || h>=1.) return 0.;
-    float rain=uFrame.sunDirAndRain.w;
+    float rain=weatherOvercast();
     vec3 p=(wp+vec3(uFrame.cameraDeltaAndTime.w*1.8,0.,0.))*vec3(.008,.010,.008);
     float envelope=smoothstep(0.,.18,h)*(1.-smoothstep(.48,1.,h));
     float threshold=.61-.19*rain+.24*(1.-envelope);
@@ -99,14 +102,14 @@ vec3 renderSky(vec3 d, bool reflected) {
     vec3 sun=uFrame.sunDirAndRain.xyz;
     float day=smoothstep(-.12,.18,sun.y);
     vec3 sky=skyRadiance(d);
-    float clear=day*(1.-uFrame.sunDirAndRain.w);
+    float clear=day*(1.-weatherOvercast());
     sky*=mix(vec3(1.),vec3(.72,.88,1.06),clear*smoothstep(.02,.55,d.y));
     if(d.y>.04 && !reflected) {
         vec3 high=mix(vec3(.96,.53,.28),vec3(.96,.98,1.),smoothstep(.02,.35,sun.y));
         sky=mix(sky,high,.135*clear*cirrus(d));
     }
     sky+=discLight(d);
-    if(day<1.) sky+=stars(d)*(1.-day)*(1.-uFrame.sunDirAndRain.w);
+    if(day<1.) sky+=stars(d)*(1.-day)*(1.-weatherOvercast());
     vec3 eye=uFrame.cameraAndPhase.xyz;
     if(abs(d.y)<.01) return sky;
     vec2 span=(vec2(256.,326.)-eye.y)/d.y;
@@ -115,7 +118,7 @@ vec3 renderSky(vec3 d, bool reflected) {
     vec3 light=sun.y>0.?sun:uFrame.moonAndHeld.xyz;
     vec3 sunTint=mix(vec3(1.,.39,.15),vec3(1.,.96,.9),smoothstep(.03,.48,sun.y));
     float silver=pow(max(dot(light,d),0.),8.);
-    float rain=uFrame.sunDirAndRain.w;
+    float rain=weatherOvercast();
     float trans=1.;
     vec3 cloud=vec3(0.);
     int count=reflected ? 12 : 32;

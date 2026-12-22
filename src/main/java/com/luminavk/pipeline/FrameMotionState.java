@@ -16,7 +16,14 @@ import java.nio.ByteBuffer;
 public final class FrameMotionState {
 	/** Size in bytes of GLSL std140 {@code FrameUBO}. */
 	public static final int UBO_SIZE_BYTES = 240;
+	private static volatile boolean hasLocalRain = false;
+	private static volatile boolean hasLocalSnow = false;
 	private static float phase = -1f;
+
+	public static void setLocalWeather(boolean rain, boolean snow) {
+		hasLocalRain = rain;
+		hasLocalSnow = snow;
+	}
 	private static final Vector3f moonDirection = new Vector3f();
 	private static HandLight heldLight = HandLight.OFF;
 
@@ -177,7 +184,18 @@ public final class FrameMotionState {
 		buffer.putFloat(176, sunDirection.x);
 		buffer.putFloat(180, sunDirection.y);
 		buffer.putFloat(184, sunDirection.z);
-		buffer.putFloat(188, rainStrength);
+		// Encoding: 0 = clear, (0, 1] = local liquid rain, [-1, 0) = dry overcast, < -1 = local snow (-(1 + strength)).
+		float encodedWeather;
+		if (rainStrength <= 0.0f) {
+			encodedWeather = 0.0f;
+		} else if (hasLocalRain) {
+			encodedWeather = rainStrength;
+		} else if (hasLocalSnow) {
+			encodedWeather = -(1.0f + rainStrength);
+		} else {
+			encodedWeather = -rainStrength;
+		}
+		buffer.putFloat(188, encodedWeather);
 		buffer.putFloat(192, moonDirection.x);
 		buffer.putFloat(196, moonDirection.y);
 		buffer.putFloat(200, moonDirection.z);

@@ -27,7 +27,7 @@ layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D outRTLighting;
 layout(set = 0, binding = 7) uniform sampler2D uBlockAtlas;
 
 layout(std430, set = 0, binding = 8) readonly buffer InstanceAttrTable {
-    uint64_t quadAttrAddrs[4096];
+    uint64_t quadAttrAddrs[16384];
     uint64_t tileAddress;
     uint64_t padding;
     vec4 lamps[4096];
@@ -57,6 +57,7 @@ struct HitMaterial {
     float alpha;
     vec3 normal;
     float emission;
+    float sky;
     uint matType;
 };
 
@@ -92,9 +93,10 @@ HitMaterial sampleHitMaterial(int instanceIdx, int primId, vec2 bary, float mip)
     mat.alpha = 1.0;
     mat.normal = vec3(0.0, 1.0, 0.0);
     mat.emission = 0.0;
+    mat.sky = 1.0;
     mat.matType = MAT_SOLID;
 
-    if (instanceIdx < 0 || instanceIdx >= 4096 || primId < 0) {
+    if (instanceIdx < 0 || instanceIdx >= 16384 || primId < 0) {
         return mat;
     }
 
@@ -117,9 +119,11 @@ HitMaterial sampleHitMaterial(int instanceIdx, int primId, vec2 bary, float mip)
     ) / 255.0;
     mat.emission = float((packedMeta >> 24u) & 0xFu) / 15.0;
     mat.matType = (packedMeta >> 28u) & 0x7u;
-    mat.tile=int(round(nMeta.x*.25));
-    mat.id=int(round(nMeta.y*.25));
-    mat.normal=nMeta.xyz-vec3(4*mat.tile,4*mat.id,0);
+    mat.tile = int(round(nMeta.x * 0.25));
+    mat.id = int(round(nMeta.y * 0.25));
+    int sky = clamp(int(round(nMeta.z * 0.25)), 0, 15);
+    mat.sky = float(sky) / 15.0;
+    mat.normal = nMeta.xyz - vec3(4 * mat.tile, 4 * mat.id, 4 * sky);
 
     if(mat.matType==MAT_FLUID && mat.id==10) {
         // Even indirect bounces should be independent of the animated water atlas.
@@ -180,6 +184,13 @@ bool blocked(vec3 start, vec3 dir, float endT) {
     return traceAlphaAwareRay(q,true);
 }
 
+// Includes solid, cutout (leaves), AND translucent (glass/ice) roofs so precipitation & ripples stop under any shelter.
+bool rainBlocked(vec3 start, float endT) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, uTLAS, gl_RayFlagsTerminateOnFirstHitEXT, 0xff, start, 0.02, vec3(0.0, 1.0, 0.0), endT);
+    return traceAlphaAwareRay(q, false);
+}
+
 vec3 localLight(vec3 p, vec3 n, vec4 source, vec4 color, float inset) {
     vec3 delta=source.xyz-p;
     float d2=dot(delta,delta);
@@ -187,7 +198,16 @@ vec3 localLight(vec3 p, vec3 n, vec4 source, vec4 color, float inset) {
     float d=sqrt(d2);
     vec3 dir=delta/d;
     float cosine=max(0.,dot(n,dir));
-    if(cosine<=0. || (d>inset+.02 && blocked(p,dir,d-inset))) return vec3(0.);
+    float effectiveInset = inset;
+    if (effectiveInset < 0.0) {
+        // Compute exact exit distance from the lamp anchor (x+0.5, y+0.68, z+0.5) to its 1x1x1 voxel faces.
+        vec3 toFace = vec3(0.5, dir.y > 0.0 ? 0.68 : 0.32, 0.5);
+        effectiveInset = min(
+            min(toFace.x / max(abs(dir.x), 1e-4), toFace.y / max(abs(dir.y), 1e-4)),
+            toFace.z / max(abs(dir.z), 1e-4)
+        ) + 0.035;
+    }
+    if (cosine <= 0.0 || (d > effectiveInset + 0.02 && blocked(p, dir, d - effectiveInset))) return vec3(0.0);
     return color.rgb*color.w*cosine*sq(1.-d2/sq(source.w))/(1.+.58*d2);
 }
 
@@ -206,7 +226,7 @@ vec3 illumination(vec3 p, vec3 n, float day, out float coverage) {
             vec4 source=uInstanceAttrs.lamps[i];
             if(source.w>0.) {
                 coverage=max(coverage,1.-smoothstep(.48,1.,length(source.xyz-p)/source.w));
-                sum+=localLight(p,n,source,uInstanceAttrs.lamps[i+1],.84);
+                sum+=localLight(p,n,source,uInstanceAttrs.lamps[i+1],-1.0);
             }
         }
     }
@@ -221,26 +241,33 @@ vec3 illumination(vec3 p, vec3 n, float day) {
 vec3 shadeRadianceHit(HitMaterial h, vec3 hitPos, vec3 dir, float day, bool castShadow) {
     vec3 hitN = dot(dir, h.normal) > 0.0 ? -h.normal : h.normal;
     vec3 hitOrigin = hitPos + hitN * 0.025;
-    float direct = max(dot(hitN, uFrame.sunDirAndRain.xyz), 0.0) * day;
+    float hitSky = pow(clamp(h.sky, 0.0, 1.0), 1.35);
+    float hitDay = day * hitSky;
+    float direct = max(dot(hitN, uFrame.sunDirAndRain.xyz), 0.0) * hitDay;
     if (castShadow && direct > 0.01 && blocked(hitOrigin, uFrame.sunDirAndRain.xyz, 96.0)) {
         direct = 0.0;
     }
-    vec3 light = illumination(hitOrigin, hitN, day);
-    return h.albedo * (mix(0.036, 0.34, day) + direct + light + 2.5 * h.emission);
+    vec3 light = illumination(hitOrigin, hitN, hitDay);
+    return h.albedo * (mix(0.008, 0.34, hitDay) + direct + light + 2.5 * h.emission);
 }
 
-vec3 radianceEx(vec3 start, vec3 dir, float day, float rough, float tMin, bool castShadow) {
+vec3 radianceEx(vec3 start, vec3 dir, float day, float rough, float tMin, bool castShadow, float skyMask) {
     rayQueryEXT q;
     rayQueryInitializeEXT(q, uTLAS, 0u, 0xff, start, tMin, dir, 112.0);
-    if (!traceAlphaAwareRay(q, true))
-        return uFrame.cameraAndPhase.w >= 0.0 ? renderSky(dir, true) : vec3(0.04, 0.02, 0.045);
+    if (!traceAlphaAwareRay(q, true)) {
+        if (uFrame.cameraAndPhase.w < 0.0) {
+            return vec3(0.04, 0.02, 0.045);
+        }
+        float skyVis = smoothstep(0.05, 0.45, skyMask);
+        return mix(vec3(0.004, 0.005, 0.008), renderSky(dir, true), skyVis);
+    }
     HitMaterial h = committed(q, rough * 3.0);
     vec3 hitPos = start + dir * rayQueryGetIntersectionTEXT(q, true);
     return shadeRadianceHit(h, hitPos, dir, day, castShadow);
 }
 
 vec3 radiance(vec3 start, vec3 dir, float day, float rough) {
-    return radianceEx(start, dir, day, rough, 0.002, false);
+    return radianceEx(start, dir, day, rough, 0.002, false, 1.0);
 }
 
 // Refract through a parallel slab without skipping solid/cutout terrain inside the slab.
@@ -276,14 +303,14 @@ vec3 transmit(HitMaterial h, vec3 p, vec3 v, vec3 n, float day) {
 
     // Step 2: emergent ray from the verified clear exit point.
     vec3 exitStart = p + bent * max(0.0, travel - 0.005);
-    vec3 through = radianceEx(exitStart, v, day, 0.02, 0.002, true);
+    vec3 through = radianceEx(exitStart, v, day, 0.02, 0.002, true, h.sky);
     return through * pow(max(tint, vec3(0.08)), vec3(travel));
 }
 
 vec3 volume(vec3 v, float dist, vec3 light, vec3 scatter, float seed) {
     if(dist<3.) return vec3(0.);
     float dt=min(dist,128.)*.25;
-    float rain=uFrame.sunDirAndRain.w;
+    float rain=weatherOvercast();
     float phase=.24+1.65*pow(max(0.,dot(v,light)),8.);
     float sum=0., trans=1.;
     for(int i=0;i<4;i++) {
@@ -298,55 +325,252 @@ vec3 volume(vec3 v, float dist, vec3 light, vec3 scatter, float seed) {
     return scatter*phase*sum;
 }
 
+vec3 applyRainStreaks(vec3 color, vec3 v, float dist, vec3 sunDir, vec3 sunColor, float day) {
+    float rain = weatherRain();
+    if (rain <= 0.01) return color;
+    float horiz = length(v.xz);
+    float poleFade = smoothstep(0.04, 0.20, horiz);
+    if (poleFade <= 0.001) return color;
+
+    float time = uFrame.cameraDeltaAndTime.w;
+    float angle = atan(v.z, v.x);
+    vec3 ambient = mix(vec3(0.045, 0.055, 0.085), vec3(0.42, 0.48, 0.55), day);
+    vec3 sunGlint = sunColor * (0.18 * pow(max(0.0, dot(v, sunDir)), 4.0) * day);
+
+    const float radii[4] = float[4](2.4, 5.2, 10.5, 19.5);
+    for (int i = 0; i < 4; i++) {
+        float t = radii[i] / max(horiz, 0.08);
+        if (t >= dist || t > 28.0) continue;
+        vec3 p = v * t;
+        // Hardware RT occlusion stops rain beneath roofs, overhangs, glass, and dense tree canopies.
+        if (rainBlocked(p, 64.0)) continue;
+
+        vec3 wp = p + uFrame.cameraAndPhase.xyz;
+        float uCoord = angle * (radii[i] * 6.5) + wp.y * 0.16 + float(i) * 19.3;
+        float cellX = floor(uCoord);
+        float localX = fract(uCoord) - 0.5;
+
+        float h1 = hash12(vec2(cellX, float(i) * 13.7 + 1.1));
+        float h2 = hash12(vec2(cellX, float(i) * 27.3 + 5.7));
+        float h3 = hash12(vec2(cellX, float(i) * 41.9 + 9.3));
+        float h4 = hash12(vec2(cellX, float(i) * 53.1 + 3.9));
+
+        float speed = 13.0 + 7.0 * h1;
+        float phase = h2 * 37.0;
+        float len = 0.24 + 0.28 * h3;
+        float jitterX = (h4 - 0.5) * 0.55;
+
+        float vy = wp.y * 0.48 + time * speed + phase;
+        float cellY = floor(vy);
+        float localY = fract(vy);
+
+        float present = step(0.68, hash12(vec2(cellX + float(i) * 31.0, cellY)));
+        if (present <= 0.0) continue;
+
+        float width = 0.032 + 0.014 * h3;
+        float distX = abs(localX - jitterX);
+        float horizMask = 1.0 - smoothstep(width * 0.35, width, distX);
+        float vertMask = smoothstep(0.0, 0.06, localY)
+            * pow(clamp(1.0 - localY / len, 0.0, 1.0), 1.6)
+            * step(localY, len);
+        float distFade = 1.0 - smoothstep(14.0, 28.0, t);
+        float layerFade = mix(0.85, 0.42, float(i) / 3.0);
+        float mask = present * horizMask * vertMask * poleFade * distFade * layerFade;
+        if (mask <= 0.002) continue;
+
+        vec3 streakCol = ambient + sunGlint + illumination(p, -v, day) * 0.9;
+        float alpha = clamp(mask * rain * 0.36, 0.0, 0.42);
+        color = mix(color, streakCol, alpha) + streakCol * alpha * 0.22;
+    }
+    return color;
+}
+
+vec3 applySnowFlakes(vec3 color, vec3 v, float dist, vec3 sunDir, vec3 sunColor, float day) {
+    float snow = weatherSnow();
+    if (snow <= 0.01) return color;
+    float horiz = length(v.xz);
+    float poleFade = smoothstep(0.05, 0.22, horiz);
+    if (poleFade <= 0.001) return color;
+
+    float time = uFrame.cameraDeltaAndTime.w;
+    float angle = atan(v.z, v.x);
+    float camSpeed = length(uFrame.cameraDeltaAndTime.xyz);
+    // Fade the closest shell smoothly while sprinting so foreground flakes never strobe or smear.
+    float sprintNearFade = mix(1.0, smoothstep(0.38, 0.08, camSpeed), 0.75);
+    vec3 ambient = mix(vec3(0.09, 0.12, 0.18), vec3(0.68, 0.74, 0.82), day);
+    vec3 moonLit = vec3(0.14, 0.19, 0.28) * smoothstep(-0.05, 0.25, uFrame.moonAndHeld.y) * (1.0 - day);
+
+    const float radii[5] = float[5](2.0, 4.2, 7.8, 13.5, 22.0);
+    for (int i = 0; i < 5; i++) {
+        float t = radii[i] / max(horiz, 0.08);
+        if (t >= dist || t > 26.0) continue;
+        vec3 p = v * t;
+        if (rainBlocked(p, 64.0)) continue;
+
+        float nearFade = (i == 0) ? sprintNearFade : mix(1.0, sprintNearFade, 0.25 * max(0.0, 1.0 - float(i) * 0.5));
+        if (nearFade <= 0.01) continue;
+
+        vec3 wp = p + uFrame.cameraAndPhase.xyz;
+        float sway = sin(time * 1.4 + wp.y * 0.45 + float(i) * 2.1) * 0.28;
+        float uCoord = angle * (radii[i] * 3.8) + sway + float(i) * 13.7;
+        float cellX = floor(uCoord);
+        float localX = fract(uCoord) - 0.5;
+
+        float h1 = hash12(vec2(cellX, float(i) * 17.3 + 2.1));
+        float h2 = hash12(vec2(cellX, float(i) * 29.1 + 7.4));
+        float h3 = hash12(vec2(cellX, float(i) * 43.7 + 4.9));
+
+        float fallSpeed = 1.8 + 1.4 * h1;
+        float phase = h2 * 41.0;
+        float vy = wp.y * 0.85 + time * fallSpeed + phase;
+        float cellY = floor(vy);
+        float localY = fract(vy) - 0.5;
+
+        float present = step(0.62, hash12(vec2(cellX + float(i) * 23.0, cellY)));
+        if (present <= 0.0) continue;
+
+        float h4 = hash12(vec2(cellX + 5.3, cellY + 9.1));
+        vec2 offset = vec2((h3 - 0.5) * 0.42, (h4 - 0.5) * 0.42);
+        vec2 d = vec2(localX, localY) - offset;
+        float size = mix(0.095, 0.068, float(i) / 4.0) * (0.8 + 0.4 * h3);
+        float r2 = dot(d, d);
+        float flake = exp(-r2 / (size * size));
+        float distFade = 1.0 - smoothstep(16.0, 26.0, t);
+        float layerFade = mix(0.88, 0.46, float(i) / 4.0);
+        float mask = present * flake * poleFade * distFade * layerFade * nearFade;
+        if (mask <= 0.004) continue;
+
+        vec3 flakeCol = ambient + moonLit + illumination(p, -v, day) * 1.1;
+        float alpha = clamp(mask * snow * 0.62, 0.0, 0.72);
+        color = mix(color, flakeCol, alpha);
+    }
+    return color;
+}
+
 bool isWater(HitMaterial m) {
     return m.matType==MAT_FLUID && m.id==10;
 }
 
 // Trace the bed along the bent ray. Main color already contains vanilla water,
 // and raster depth may refer to either the surface or the unrefracted bottom.
-vec3 waterTransmission(vec3 start, vec3 dir, float day, float time) {
-    const float maxDepth=32.;
-    vec3 deep=vec3(.009,.066,.092)*mix(.065,1.,day);
+vec3 waterTransmission(vec3 start, vec3 dir, float day, float time, float surfaceSky) {
+    const float maxDepth = 32.0;
+    float skyExposure = pow(clamp(surfaceSky, 0.0, 1.0), 1.35);
+    float skyDay = day * skyExposure;
+    vec3 deep = vec3(0.009, 0.066, 0.092) * mix(0.015, 1.0, skyDay);
     rayQueryEXT bed;
-    rayQueryInitializeEXT(bed,uTLAS,0u,0xff,start,.0005,dir,maxDepth);
-    if(!traceAlphaAwareRay(bed,true)) return deep;
-    float thickness=rayQueryGetIntersectionTEXT(bed,true);
-    HitMaterial hit=committed(bed,0.);
-    vec3 p=start+dir*thickness;
-    vec3 n=dot(dir,hit.normal)>0. ? -hit.normal : hit.normal;
-    vec3 origin=p+n*.02;
-    vec3 sun=uFrame.sunDirAndRain.xyz;
-    float direct=max(0.,dot(n,sun))*day;
-    if(direct>.01 && blocked(origin,sun,96.)) direct=0.;
-    float caustic=waterCaustics(p.xz+uFrame.cameraAndPhase.xz,time);
-    vec3 energy=vec3(mix(.026,.29,day)+direct*(.60+.32*caustic)+hit.emission*2.);
-    energy+=illumination(origin,n,day);
-    vec3 trans=exp(-vec3(.32,.123,.088)*thickness);
-    vec3 bedColor=hit.albedo*energy*vec3(.64,.91,.98);
-    return mix(deep,bedColor,trans);
+    rayQueryInitializeEXT(bed, uTLAS, 0u, 0xff, start, 0.0005, dir, maxDepth);
+    if (!traceAlphaAwareRay(bed, true)) return deep;
+    float thickness = rayQueryGetIntersectionTEXT(bed, true);
+    HitMaterial hit = committed(bed, 0.0);
+    vec3 p = start + dir * thickness;
+    vec3 n = dot(dir, hit.normal) > 0.0 ? -hit.normal : hit.normal;
+    vec3 origin = p + n * 0.02;
+    vec3 sun = uFrame.sunDirAndRain.xyz;
+    float bedSky = max(skyExposure * exp(-thickness * 0.08), pow(clamp(hit.sky, 0.0, 1.0), 1.35));
+    float bedDay = day * bedSky;
+    float direct = max(0.0, dot(n, sun)) * bedDay;
+    if (direct > 0.01 && blocked(origin, sun, 96.0)) direct = 0.0;
+    float caustic = waterCaustics(p.xz + uFrame.cameraAndPhase.xz, time);
+    vec3 energy = vec3(mix(0.008, 0.29, bedDay) + direct * (0.60 + 0.32 * caustic) + hit.emission * 2.0);
+    energy += illumination(origin, n, bedDay);
+    vec3 trans = exp(-vec3(0.32, 0.123, 0.088) * thickness);
+    vec3 bedColor = hit.albedo * energy * vec3(0.64, 0.91, 0.98);
+    return mix(deep, bedColor, trans);
 }
 
-vec3 waterLight(vec3 v, float t, vec3 axis, float day) {
-    vec3 pos=v*t;
-    vec3 geometric=dot(axis,v)>0. ? -axis : axis;
-    vec3 normal=geometric;
-    float time=uFrame.cameraDeltaAndTime.w;
-    if(abs(axis.y)>.5) {
-        vec2 xz=pos.xz+uFrame.cameraAndPhase.xz;
-        float footprint=t*1.5/(uFrame.viewportAndFar.y*max(.025,abs(v.y)));
-        vec2 slope=waveGrad(xz,time,footprint);
-        float rain=uFrame.sunDirAndRain.w;
-        if(rain>.01 && t<38.) slope+=rainRippleGrad(xz,time)*rain*rain*(1.-smoothstep(22.,38.,t));
-        normal=normalize(vec3(-slope.x,1.,-slope.y))*geometric.y;
+vec3 waterLight(vec3 v, float t, vec3 axis, float day, float surfaceSky) {
+    vec3 pos = v * t;
+    vec3 geometric = dot(axis, v) > 0.0 ? -axis : axis;
+    vec3 normal = geometric;
+    float time = uFrame.cameraDeltaAndTime.w;
+    float skyExposure = pow(clamp(surfaceSky, 0.0, 1.0), 1.35);
+    float footprint = t * 1.5 / (uFrame.viewportAndFar.y * max(0.025, abs(abs(axis.y) > 0.5 ? v.y : dot(v, geometric))));
+    if (abs(axis.y) > 0.5) {
+        vec2 xz = pos.xz + uFrame.cameraAndPhase.xz;
+        vec2 slope = waveGrad(xz, time, footprint);
+        float rain = weatherRain() * smoothstep(0.5, 0.95, surfaceSky);
+        if (rain > 0.01 && t < 38.0 && !rainBlocked(pos + geometric * 0.02, 64.0))
+            slope += rainRippleGrad(xz, time) * rain * rain * (1.0 - smoothstep(22.0, 38.0, t));
+        normal = normalize(vec3(-slope.x, 1.0, -slope.y)) * geometric.y;
+    } else {
+        // Subtle downward-flowing normal ripples for vertical waterfall faces.
+        vec3 wp = pos + uFrame.cameraAndPhase.xyz;
+        float flowCoord = abs(axis.x) > 0.5 ? wp.z : wp.x;
+        vec2 slope = waveGrad(vec2(flowCoord, wp.y + time * 1.6), time, footprint) * 0.55;
+        vec3 tangent = abs(axis.x) > 0.5 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+        normal = normalize(geometric - tangent * slope.x - vec3(0.0, 1.0, 0.0) * slope.y);
     }
-    vec3 r=reflect(v,normal);
-    r=normalize(r+geometric*max(0.,.002-dot(r,geometric)));
-    vec3 reflected=radiance(pos+geometric*.025,r,day,.04);
-    vec3 bent=refract(v,normal,1./1.333);
-    vec3 water=waterTransmission(pos+geometric*.002,bent,day,time);
-    water+=illumination(pos+geometric*.03,normal,day)*.10;
-    float f=.035+.965*pow(1.-clamp(dot(-v,normal),0.,1.),5.);
-    return mix(water,reflected,min(1.,f+.085));
+    vec3 r = reflect(v, normal);
+    r = normalize(r + geometric * max(0.0, 0.002 - dot(r, geometric)));
+    vec3 reflected = radianceEx(pos + geometric * 0.025, r, day, 0.04, 0.002, true, surfaceSky);
+    vec3 bent = refract(v, normal, 1.0 / 1.333);
+    if (dot(bent, bent) < 1e-6) bent = v;
+    vec3 water = waterTransmission(pos + geometric * 0.002, bent, day, time, surfaceSky);
+    water += illumination(pos + geometric * 0.03, normal, day * skyExposure) * 0.10;
+    float f = 0.035 + 0.965 * pow(1.0 - clamp(dot(-v, normal), 0.0, 1.0), 5.0);
+    return mix(water, reflected, min(1.0, f + 0.085 * skyExposure));
+}
+
+vec3 underwaterScatter(vec3 viewDir, vec3 sunDir, float day) {
+    float depthFade = exp(-max(0.0, 62.0 - uFrame.cameraAndPhase.y) * 0.032);
+    float up = clamp(viewDir.y, -1.0, 1.0);
+    vec3 abyss = vec3(0.006, 0.032, 0.068);
+    vec3 horizon = vec3(0.028, 0.165, 0.245);
+    vec3 zenith = vec3(0.085, 0.34, 0.44);
+    vec3 base = up >= 0.0 ? mix(horizon, zenith, pow(up, 0.65)) : mix(horizon, abyss, pow(-up, 0.75));
+    float rain = weatherOvercast();
+    float sdot = max(0.0, dot(viewDir, sunDir));
+    vec3 sunTint = mix(vec3(0.35, 0.75, 0.85), vec3(0.55, 0.95, 1.0), smoothstep(0.05, 0.45, sunDir.y));
+    vec3 sunGlow = sunTint * (pow(sdot, 6.0) * 0.35 + pow(sdot, 36.0) * 0.85) * (1.0 - 0.55 * rain) * smoothstep(-0.02, 0.25, sunDir.y);
+    return (base + sunGlow) * mix(0.06, 1.0, day) * (1.0 - 0.38 * rain) * mix(0.28, 1.0, depthFade);
+}
+
+vec3 underwaterVolume(vec3 v, float dist, vec3 sunDir, vec3 sunColor, float day, float seed) {
+    if (day <= 0.02 || dist < 0.8) return vec3(0.0);
+    float maxT = min(dist, 44.0);
+    float dt = maxT / 8.0;
+    float sum = 0.0;
+    float time = uFrame.cameraDeltaAndTime.w;
+    float sunY = max(0.25, sunDir.y);
+    for (int i = 0; i < 8; i++) {
+        float t = (float(i) + seed) * dt;
+        vec3 p = v * t;
+        vec3 world = p + uFrame.cameraAndPhase.xyz;
+        if (!blocked(p, sunDir, 112.0)) {
+            float sub = max(0.0, 62.0 - world.y);
+            vec2 proj = world.xz + sunDir.xz * (sub / sunY);
+            float caust = 0.45 + 0.85 * waterCaustics(proj, time);
+            sum += caust * exp(-sub * 0.055) * exp(-t * 0.042) * dt;
+        }
+    }
+    float phase = 0.24 + 1.75 * pow(max(0.0, dot(v, sunDir)), 5.0);
+    return vec3(0.14, 0.52, 0.68) * sunColor * day * (1.0 - 0.55 * weatherOvercast()) * phase * sum * 0.024;
+}
+
+vec3 underwaterSurface(vec3 v, float t, vec3 axis, float day, float surfaceSky) {
+    vec3 pos = v * t;
+    vec3 geometric = dot(axis, v) > 0.0 ? -axis : axis;
+    vec3 normal = geometric;
+    float time = uFrame.cameraDeltaAndTime.w;
+    float footprint = t * 1.5 / (uFrame.viewportAndFar.y * max(0.025, abs(abs(axis.y) > 0.5 ? v.y : dot(v, geometric))));
+    if (abs(axis.y) > 0.5) {
+        vec2 xz = pos.xz + uFrame.cameraAndPhase.xz;
+        vec2 slope = waveGrad(xz, time, footprint);
+        normal = normalize(vec3(-slope.x, 1.0, -slope.y)) * geometric.y;
+    }
+    vec3 outAir = refract(v, normal, 1.333);
+    vec3 refl = reflect(v, normal);
+    refl = normalize(refl + geometric * max(0.0, 0.002 - dot(refl, geometric)));
+    vec3 below = waterTransmission(pos + geometric * 0.005, refl, day, time, surfaceSky);
+    if (dot(outAir, outAir) > 1e-6) {
+        // Inside Snell's window: refract upward into the sky and world above.
+        vec3 above = radianceEx(pos - geometric * 0.015, normalize(outAir), day, 0.02, 0.002, true, surfaceSky);
+        float f = 0.04 + 0.96 * pow(1.0 - clamp(dot(-v, normal), 0.0, 1.0), 4.0);
+        return mix(above * vec3(0.76, 0.95, 1.0), below * 1.12, f);
+    }
+    // Total internal reflection outside Snell's window.
+    return below * 1.15;
 }
 
 void main() {
@@ -363,34 +587,56 @@ void main() {
     float depth = texelFetch(uDepth, source, 0).r;
 
     // RenderPearl uses Reversed-Z: sky/cleared far depth is 0.0.
-    bool overworld=uFrame.cameraAndPhase.w>=0.;
+    bool overworld = uFrame.cameraAndPhase.w >= 0.0;
+    bool underwater = uFrame.cameraAndPhase.w == -2.0;
+    bool overworldSky = overworld || underwater;
     if (depth <= 0.000001) {
         // Clear glass can be cut out of the raster depth entirely, including against sky.
-        vec3 ray=normalize(reconstructPosRel(sampleUv,0.));
-        if(overworld) {
+        vec3 ray = normalize(reconstructPosRel(sampleUv, 0.0));
+        vec3 sunDir = normalize(uFrame.sunDirAndRain.xyz);
+        vec3 sunColor = mix(vec3(1.0, 0.52, 0.25), vec3(1.05, 0.98, 0.90), smoothstep(0.05, 0.45, sunDir.y));
+        float day = smoothstep(-0.08, 0.2, uFrame.sunDirAndRain.y) * (1.0 - 0.65 * weatherOvercast());
+        float frameSeed = mod(uFrame.viewportAndFar.w, 64.0) * 0.61803399;
+        float ign = interleavedGradientNoise(vec2(px) + frameSeed * 17.0);
+        float seed = 0.5 + 0.35 * (ign - 0.5);
+        if (overworldSky) {
             rayQueryEXT q;
-            rayQueryInitializeEXT(q,uTLAS,0u,0xff,vec3(0.),.035,ray,72.);
-            if(traceAlphaAwareRay(q,false)) {
-                HitMaterial m=committed(q,0.);
-                if(isWater(m)) {
-                    float t=rayQueryGetIntersectionTEXT(q,true);
-                    float day=smoothstep(-.08,.2,uFrame.sunDirAndRain.y)*(1.-.65*uFrame.sunDirAndRain.w);
-                    imageStore(outRTLighting,px,vec4(waterLight(ray,t,m.normal,day),t));
+            rayQueryInitializeEXT(q, uTLAS, 0u, 0xff, vec3(0.0), 0.035, ray, 72.0);
+            if (traceAlphaAwareRay(q, false)) {
+                HitMaterial m = committed(q, 0.0);
+                if (isWater(m)) {
+                    float t = rayQueryGetIntersectionTEXT(q, true);
+                    vec3 lit = underwater
+                        ? (underwaterSurface(ray, t, m.normal, day, m.sky) + underwaterVolume(ray, t, sunDir, sunColor, day, seed))
+                        : applySnowFlakes(applyRainStreaks(waterLight(ray, t, m.normal, day, m.sky), ray, t, sunDir, sunColor, day), ray, t, sunDir, sunColor, day);
+                    imageStore(outRTLighting, px, vec4(lit, t));
                     return;
                 }
-                if(m.id>=50 && m.id<=52) {
-                    float t=rayQueryGetIntersectionTEXT(q,true);
-                    vec3 n=dot(ray,m.normal)>0. ? -m.normal : m.normal;
-                    float day=smoothstep(-.08,.2,uFrame.sunDirAndRain.y);
-                    float f=.055+.945*pow(1.-clamp(dot(n,-ray),0.,1.),5.);
-                    vec3 c=mix(transmit(m,ray*t,ray,n,day),renderSky(reflect(ray,n),true),f);
-                    imageStore(outRTLighting,px,vec4(c,t));
+                if (m.id >= 50 && m.id <= 52) {
+                    float t = rayQueryGetIntersectionTEXT(q, true);
+                    vec3 n = dot(ray, m.normal) > 0.0 ? -m.normal : m.normal;
+                    float gDay = smoothstep(-0.08, 0.2, uFrame.sunDirAndRain.y);
+                    float f = 0.055 + 0.945 * pow(1.0 - clamp(dot(n, -ray), 0.0, 1.0), 5.0);
+                    vec3 skyRefl = mix(vec3(0.004, 0.005, 0.008), renderSky(reflect(ray, n), true), smoothstep(0.05, 0.45, m.sky));
+                    vec3 c = mix(transmit(m, ray * t, ray, n, gDay), skyRefl, f);
+                    if (overworld) {
+                        c = applyRainStreaks(c, ray, t, sunDir, sunColor, day);
+                        c = applySnowFlakes(c, ray, t, sunDir, sunColor, day);
+                    }
+                    imageStore(outRTLighting, px, vec4(c, t));
                     return;
                 }
             }
         }
-        vec3 dir=ray;
-        imageStore(outRTLighting, px, overworld ? vec4(renderSky(dir,false),-1.) : vec4(0.));
+        if (underwater) {
+            vec3 bg = underwaterScatter(ray, sunDir, day) + underwaterVolume(ray, 44.0, sunDir, sunColor, day, seed);
+            imageStore(outRTLighting, px, vec4(bg, -1.0));
+            return;
+        }
+        vec3 skyCol = overworld
+            ? applySnowFlakes(applyRainStreaks(renderSky(ray, false), ray, 28.0, sunDir, sunColor, day), ray, 28.0, sunDir, sunColor, day)
+            : vec3(0.0);
+        imageStore(outRTLighting, px, vec4(skyCol, overworld ? -1.0 : 0.0));
         return;
     }
 
@@ -432,7 +678,7 @@ void main() {
         surfaceT=rayQueryGetIntersectionTEXT(primary,true);
         face=committed(primary,0.);
     }
-    bool matched=found && abs(surfaceT-dist)<.08;
+    bool matched = found && abs(surfaceT - dist) < max(0.08, 0.015 * dist);
     bool glass=found && face.id>=50 && face.id<=52;
     bool fluid=found && isWater(face);
     if(matched || glass || fluid) {
@@ -472,29 +718,31 @@ void main() {
         glow=spec.a<.999 ? spec.a*mapWeight : 0.;
     }
     vec3 sunDir = normalize(uFrame.sunDirAndRain.xyz);
-    float sunDay = smoothstep(-0.08, 0.2, sunDir.y) * (1.0 - uFrame.sunDirAndRain.w * 0.65);
+    float sunDay = smoothstep(-0.08, 0.2, sunDir.y) * (1.0 - weatherOvercast() * 0.65);
 
-    if(!overworld) sunDay=0.;
+    if (!overworldSky) sunDay = 0.0;
     vec3 skyBounce = mix(vec3(0.08, 0.12, 0.24), vec3(0.72, 0.86, 1.10), sunDay);
     vec3 sunColor = mix(vec3(1.0, 0.52, 0.25), vec3(1.05, 0.98, 0.90), smoothstep(0.05, 0.45, sunDir.y));
 
     // Follow the actual celestial bodies, including the moon after sunset.
-    vec3 base = toLinear(textureLod(uColor, uv, 0.0).rgb);
-    float moon = smoothstep(0.0, 0.22, uFrame.moonAndHeld.y) * (1.0 - uFrame.sunDirAndRain.w);
+    vec3 base = toLinear(texelFetch(uColor, source, 0).rgb);
+    float moon = smoothstep(0.0, 0.22, uFrame.moonAndHeld.y) * (1.0 - weatherOvercast());
     bool lunar = moon > sunDay;
     vec3 lightDir = lunar ? uFrame.moonAndHeld.xyz : sunDir;
     float strength = max(sunDay, moon);
-    if(!overworld) { sunDay=0.; strength=0.; }
+    if (!overworldSky) { sunDay = 0.0; strength = 0.0; }
     vec3 lit;
-    if(overworld && fluid) {
-        lit=waterLight(viewDir,surfaceT,face.normal,sunDay);
-        dist=surfaceT;
-        posRel=viewDir*dist;
+    if (overworldSky && fluid) {
+        lit = underwater
+            ? underwaterSurface(viewDir, surfaceT, face.normal, sunDay, face.sky)
+            : waterLight(viewDir, surfaceT, face.normal, sunDay, face.sky);
+        dist = surfaceT;
+        posRel = viewDir * dist;
     } else if(glass) {
         dist=surfaceT;
         posRel=viewDir*dist;
         float fresnel=.055+.945*pow(1.-clamp(dot(N,-viewDir),0.,1.),5.);
-        vec3 reflected=radiance(posRel+N*.02,reflect(viewDir,N),sunDay,.04);
+        vec3 reflected=radianceEx(posRel+N*.02,reflect(viewDir,N),sunDay,.04,0.002,true,face.sky);
         vec3 transmitted=transmit(face,posRel,viewDir,N,sunDay);
         lit=mix(mix(transmitted,base,.16+.26*face.alpha),reflected,fresnel);
     } else {
@@ -556,6 +804,7 @@ void main() {
     // Vanilla color already includes lightmap shading. Preserve warm block lighting.
     float warm = smoothstep(0.04, 0.35, base.r - base.b);
     vec3 ambient = mix(vec3(0.76), vec3(0.23, 0.30, 0.43), strength) + indirect * 0.22;
+    if (underwater) ambient *= mix(vec3(1.0), vec3(0.62, 0.92, 1.05), 0.55);
     float fullness=clamp(abs(uFrame.cameraAndPhase.w-4.)*.25,0.,1.);
     vec3 key = lunar ? vec3(.88,1.05,1.25)*mix(.35,1.,fullness) : sunColor * vec3(1.07,1.,.88) * 1.68;
     float visibility = shadow * sqrt(ndl) * strength;
@@ -563,10 +812,17 @@ void main() {
     lit = base * mix(ambient + key * visibility, vec3(1.0), warm * (1.0 - sunDay));
     if (lunar) lit += sqrt(base) * vec3(.012,.02,.027) * visibility*fullness;
     vec3 albedo=matched ? face.albedo : sqrt(base);
+    if (underwater && visibility > 0.01 && sunDay > 0.02) {
+        float sub = max(0.0, 62.0 - (posRel.y + uFrame.cameraAndPhase.y));
+        vec2 proj = (posRel.xz + uFrame.cameraAndPhase.xz) + sunDir.xz * (sub / max(0.25, sunDir.y));
+        float caust = waterCaustics(proj, uFrame.cameraDeltaAndTime.w);
+        lit += albedo * vec3(0.38, 0.86, 1.0) * caust * visibility * exp(-sub * 0.055) * 0.72;
+    }
     float coverage;
     vec3 light=illumination(origin,N,sunDay,coverage);
     // Avoid adding the vanilla block light twice near placed lamps.
-    if(matched && overworld && face.emission==0.) {
+    // Apply to silhouette/grazing edges too so blocks never get bright 1-pixel night outlines.
+    if (overworld && !(matched && face.emission > 0.0)) {
         vec3 nightBase=albedo*(vec3(.016,.020,.034)+vec3(.025,.032,.050)*visibility*fullness);
         // Cap moonlight even outside the lamp radius so adding a light cannot
         // create a dark halo. Preserve dark cave pixels when no lamp is nearby.
@@ -579,11 +835,29 @@ void main() {
         float chroma=max(albedo.r,max(albedo.g,albedo.b))-min(albedo.r,min(albedo.g,albedo.b));
         lit+=albedo*smoothstep(.08,.36,chroma)*.48;
     }
-    float wet=uFrame.sunDirAndRain.w*smoothstep(.72,1.,N.y)*shadow;
-    if(wet>.0) {
-        float puddle=smoothstep(.32,.67,skyNoise((posRel+uFrame.cameraAndPhase.xyz)*.7))*wet;
-        gloss=mix(gloss,.96,puddle);
-        lit*=1.-.26*wet;
+    float rainHere = weatherRain();
+    float wet = 0.0;
+    if (overworld && rainHere > 0.01 && N.y > 0.72) {
+        float skyOpen = matched ? smoothstep(0.65, 0.95, face.sky) : 1.0;
+        if (skyOpen > 0.01 && !rainBlocked(origin, 64.0)) {
+            wet = rainHere * smoothstep(0.72, 0.96, N.y) * skyOpen;
+        }
+    }
+    if (wet > 0.01) {
+        vec3 wp = posRel + uFrame.cameraAndPhase.xyz;
+        float pNoise = 0.68 * skyNoise(wp * 0.38) + 0.32 * skyNoise(wp * 1.15);
+        float puddle = smoothstep(0.46, 0.66, pNoise) * wet;
+        gloss = mix(gloss, max(gloss, 0.42), wet * 0.65);
+        gloss = mix(gloss, 0.88, puddle);
+        lit *= 1.0 - 0.14 * wet - 0.12 * puddle;
+        if (dist < 28.0) {
+            float rFade = 1.0 - smoothstep(14.0, 28.0, dist);
+            vec2 rip = rainRippleGrad(wp.xz, uFrame.cameraDeltaAndTime.w) * wet * rFade;
+            N = normalize(N + vec3(-rip.x, 0.0, -rip.y) * (0.08 + 0.36 * puddle));
+            float ringGlint = clamp(length(rip) * 0.95, 0.0, 1.0) * (0.22 + 0.78 * puddle) * rFade;
+            vec3 glintCol = mix(vec3(0.08, 0.10, 0.14), vec3(0.55, 0.62, 0.70), sunDay);
+            lit += glintCol * ringGlint * 0.20;
+        }
     }
     if(gloss>.28 && dist<96.) {
         float rough=sq(1.-gloss);
@@ -591,13 +865,15 @@ void main() {
         vec3 refl=buildOrthonormalDirection(r,n0*rough*rough,n1);
         vec3 F=mix(vec3(f0),clamp(sqrt(albedo),.12,1.),metal);
         F=mix(F,vec3(1.),pow(1.-clamp(dot(N,-viewDir),0.,1.),5.));
-        vec3 reflected=radiance(origin,refl,sunDay,rough);
+        vec3 reflected=radianceEx(origin,refl,sunDay,rough,0.002,false,matched ? face.sky : 1.0);
         float spec=pow(max(dot(r,lightDir),0.),mix(12.,450.,gloss))*shadow*sunDay;
         lit=mix(lit,reflected+sunColor*spec*2.,F*gloss*gloss);
     }
     }
-    if(overworld && strength>.03)
-        lit+=volume(viewDir,dist,lightDir,lunar ? vec3(.018,.03,.052)*strength : sunColor*sunDay,n1);
+    if (overworld && strength > 0.03)
+        lit += volume(viewDir, dist, lightDir, lunar ? vec3(0.018, 0.03, 0.052) * strength : sunColor * sunDay, n1);
+    if (underwater && sunDay > 0.02)
+        lit += underwaterVolume(viewDir, dist, sunDir, sunColor, sunDay, n0);
     vec4 current = vec4(lit, dist);
 
     // Temporal accumulation denoiser using Stage 2 RG16F motion vectors.
@@ -612,6 +888,12 @@ void main() {
                 current.rgb = mix(clamp(history.rgb, current.rgb - limit, current.rgb + limit), current.rgb, 0.32);
             }
         }
+    }
+
+    // Apply crisp falling precipitation after temporal accumulation so rain & snow never smear while running.
+    if (overworld) {
+        current.rgb = applyRainStreaks(current.rgb, viewDir, dist, sunDir, sunColor, sunDay);
+        current.rgb = applySnowFlakes(current.rgb, viewDir, dist, sunDir, sunColor, sunDay);
     }
 
     imageStore(outRTLighting, px, current);

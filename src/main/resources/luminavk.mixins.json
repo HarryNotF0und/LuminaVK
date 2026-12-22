@@ -13,7 +13,9 @@
 		"IndigoTerrainMixin",
 		"IndigoBlockMixin",
 		"FluidRendererMixin",
-		"SectionBufferBuilderMixin"
+		"SectionBufferBuilderMixin",
+		"WeatherEffectRendererMixin",
+		"ParticleEngineMixin"
 	],
 	"injectors": {
 		"defaultRequire": 1

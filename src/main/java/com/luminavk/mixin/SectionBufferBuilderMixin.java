@@ -25,7 +25,15 @@ public abstract class SectionBufferBuilderMixin {
 	) {
 		if (ChunkGeometryCollector.isCollecting()) {
 			int tint = instance != null ? instance.getColor() : 0xFFFFFFFF;
-			ChunkGeometryCollector.addQuad(x, y, z, quad, false, tint);
+			int skyLight = 15;
+			if (instance != null) {
+				int skySum = 0;
+				for (int i = 0; i < 4; i++) {
+					skySum += (instance.getLightCoords(i) >>> 16) & 0xFF;
+				}
+				skyLight = Math.min(15, (skySum + 32) >>> 6);
+			}
+			ChunkGeometryCollector.addQuad(x, y, z, quad, false, tint, skyLight);
 		}
 	}
 
@@ -44,8 +52,9 @@ public abstract class SectionBufferBuilderMixin {
 		CallbackInfo ci
 	) {
 		if (ChunkGeometryCollector.isCollecting()) {
-			// Default water/fluid tint if not provided.
-			ChunkGeometryCollector.addQuad(x, y, z, quad, true, c0 != 0 ? c0 : 0xFFE4763F);
+			// FluidRenderer passes packed block/sky light in c2 (sky nibble at bits 20..23).
+			int skyLight = (c2 >>> 20) & 0xF;
+			ChunkGeometryCollector.addQuad(x, y, z, quad, true, c0 != 0 ? c0 : 0xFFE4763F, skyLight);
 		}
 	}
 }

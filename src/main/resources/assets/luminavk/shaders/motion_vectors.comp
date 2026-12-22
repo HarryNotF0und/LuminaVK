@@ -73,7 +73,7 @@ layout(set = 0, binding = 2, rg16f) uniform writeonly image2D outMotionVectors;
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (all(equal(gl_WorkGroupID.xy,uvec2(0)))) meterScene();
-    if (px.x < 128 && px.y < 65 && uFrame.cameraAndPhase.w >= 0.0)
+    if (px.x < 128 && px.y < 65 && (uFrame.cameraAndPhase.w >= 0.0 || uFrame.cameraAndPhase.w == -2.0))
         bakeSky(px + ivec2(0,63));
     ivec2 size = ivec2(uFrame.viewportAndFar.xy);
     if (px.x >= size.x || px.y >= size.y) {

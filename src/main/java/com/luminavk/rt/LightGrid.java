@@ -10,7 +10,7 @@ import net.minecraft.world.phys.Vec3;
 
 /** Eight-block cells around the camera, four strongest local lights per cell. */
 final class LightGrid {
-	static final int OFFSET = 4096 * Long.BYTES;
+	static final int OFFSET = TlasManager.MAX_INSTANCES * Long.BYTES;
 	static final int BYTES = OFFSET + 16 + 512 * 4 * 32;
 	private final float[] weights = new float[512 * 4];
 

@@ -61,6 +61,20 @@ vec3 tonemapLumina(vec3 x) {
     return ratio * tp;
 }
 
+vec3 underwaterScatter(vec3 viewDir, vec3 sunDir, float day) {
+    float depthFade = exp(-max(0.0, 62.0 - uFrame.cameraAndPhase.y) * 0.032);
+    float up = clamp(viewDir.y, -1.0, 1.0);
+    vec3 abyss = vec3(0.006, 0.032, 0.068);
+    vec3 horizon = vec3(0.028, 0.165, 0.245);
+    vec3 zenith = vec3(0.085, 0.34, 0.44);
+    vec3 base = up >= 0.0 ? mix(horizon, zenith, pow(up, 0.65)) : mix(horizon, abyss, pow(-up, 0.75));
+    float rain = weatherOvercast();
+    float sdot = max(0.0, dot(viewDir, sunDir));
+    vec3 sunTint = mix(vec3(0.35, 0.75, 0.85), vec3(0.55, 0.95, 1.0), smoothstep(0.05, 0.45, sunDir.y));
+    vec3 sunGlow = sunTint * (pow(sdot, 6.0) * 0.35 + pow(sdot, 36.0) * 0.85) * (1.0 - 0.55 * rain) * smoothstep(-0.02, 0.25, sunDir.y);
+    return (base + sunGlow) * mix(0.06, 1.0, day) * (1.0 - 0.38 * rain) * mix(0.28, 1.0, depthFade);
+}
+
 // Simplified Rayleigh + Mie aerial perspective inspired by LuminaRT atmosphere.
 vec3 applyAerialPerspective(vec3 color, vec3 viewDir, float dist, vec3 sunDir, float rain) {
     if (uFrame.cameraAndPhase.w >= 0.) {
@@ -70,9 +84,10 @@ vec3 applyAerialPerspective(vec3 color, vec3 viewDir, float dist, vec3 sunDir, f
         vec3 haze=skyRadiance(viewDir)*mix(.74,1.,dawn);
         return mix(color,haze,1.-exp(-max(0.,dist-6.)*density));
     }
-    if(uFrame.cameraAndPhase.w == -2.) {
-        vec3 transmittance=exp(-vec3(.16,.055,.042)*dist);
-        return mix(vec3(.012,.040,.052)*mix(.14,1.,smoothstep(-.1,.25,sunDir.y)),color,transmittance);
+    if (uFrame.cameraAndPhase.w == -2.) {
+        vec3 transmittance = exp(-vec3(0.068, 0.022, 0.015) * dist);
+        vec3 fogColor = underwaterScatter(viewDir, sunDir, smoothstep(-0.1, 0.25, sunDir.y));
+        return mix(fogColor, color, transmittance);
     }
     if(uFrame.cameraAndPhase.w == -3.) {
         vec3 fog=vec3(.022,.012,.044)+vec3(.032,.016,.062)*exp(-abs(viewDir.y)*3.5);
@@ -90,17 +105,21 @@ void main() {
     }
 
     vec2 uv = (vec2(px) + 0.5) / vec2(size);
-    vec3 color = toLinear(textureLod(uColor, uv, 0.0).rgb);
     ivec2 sourceSize = textureSize(uDepth, 0);
     ivec2 source = min(ivec2(uv * sourceSize), sourceSize - 1);
     vec2 sampleUv = (vec2(source) + .5) / vec2(sourceSize);
+    vec3 color = toLinear(texelFetch(uColor, source, 0).rgb);
     float depth = texelFetch(uDepth, source, 0).r;
 
-    bool overworld=uFrame.cameraAndPhase.w>=0.;
-    float day=smoothstep(-.1,.25,uFrame.sunDirAndRain.y);
+    bool overworld = uFrame.cameraAndPhase.w >= 0.;
+    bool underwater = uFrame.cameraAndPhase.w == -2.;
+    float day = smoothstep(-.1, .25, uFrame.sunDirAndRain.y);
     vec4 rtLight = texelFetch(uRTLighting, px, 0);
-    if (depth <= 0.000001 && rtLight.a>0.) {
-        color=rtLight.rgb;
+    if (depth <= 0.000001 && rtLight.a > 0.) {
+        color = rtLight.rgb;
+    } else if (depth <= 0.000001 && underwater) {
+        vec3 dir = normalize((uFrame.invCurrViewProj * vec4(sampleUv * 2. - 1. - uFrame.jitterData.xy, 0., 1.)).xyz);
+        color = rtLight.a < 0. ? rtLight.rgb : underwaterScatter(dir, normalize(uFrame.sunDirAndRain.xyz), day);
     } else if (depth<=.000001 && uFrame.cameraAndPhase.w==-3.) {
         vec3 dir=normalize((uFrame.invCurrViewProj*vec4(sampleUv*2.-1.-uFrame.jitterData.xy,0.,1.)).xyz);
         color=endSky(dir);
@@ -128,18 +147,18 @@ void main() {
             vec3 posRel = worldRel.xyz / worldRel.w;
             float dist = length(posRel);
             vec3 viewDir = posRel / max(dist, 1e-4);
-            color = applyAerialPerspective(color, viewDir, rtLight.a>0. ? rtLight.a : dist, normalize(uFrame.sunDirAndRain.xyz), uFrame.sunDirAndRain.w);
+            color = applyAerialPerspective(color, viewDir, rtLight.a>0. ? rtLight.a : dist, normalize(uFrame.sunDirAndRain.xyz), weatherOvercast());
         }
     }
 
     vec3 bloom = texture(uBloom, uv).rgb;
     color += bloom * BLOOM_STRENGTH * (overworld && depth<=.000001 ? 1.4 : 3.4);
 
-    color *= overworld ? texelFetch(uSky,ivec2(0),0).r : 1.18;
+    color *= overworld ? texelFetch(uSky, ivec2(0), 0).r : underwater ? mix(1.45, 1.25, day) : 1.18;
     color = tonemapLumina(color);
 
     float l = luminance(color);
-    float sat=1.+.1*day*(1.-uFrame.sunDirAndRain.w);
+    float sat=1.+.1*day*(1.-weatherOvercast());
     color = max(mix(vec3(l), color, sat), vec3(0.0));
 
     // Vibrance + cool-shadow / warm-highlight split toning (from LuminaRT).

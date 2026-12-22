@@ -97,7 +97,7 @@ public final class ChunkGeometryCollector {
 			this.minBlockZ = pos.minBlockZ();
 		}
 
-		void addQuad(float ox, float oy, float oz, BakedQuad quad, QuadView view, boolean isFluid, int tintRgb) {
+		void addQuad(float ox, float oy, float oz, BakedQuad quad, QuadView view, boolean isFluid, int tintRgb, int skyLight) {
 			if (quadCount >= MAX_QUADS_PER_SECTION) {
 				return;
 			}
@@ -147,12 +147,19 @@ public final class ChunkGeometryCollector {
 				quadAttrs[qa - 2] += 4 * fluidId;
 				if (fluidId == 106) emission = 15;
 			} else if (view != null) {
+				int skySum = 0;
+				for (int i = 0; i < 4; i++) {
+					skySum += (view.lightmap(i) >>> 16) & 0xFF;
+				}
+				skyLight = view.emissive() ? 0 : Math.min(15, (skySum + 32) >>> 6);
 				// Axis components are integers in [-1,1]. Keep the 48-byte stride.
 				quadAttrs[qa - 3] += 4 * (dir == Direction.UP ? material.top() : material.tile());
 				quadAttrs[qa - 2] += 4 * material.id();
 				emission = Math.max(emission, material.emission());
 				if (material.id() >= 50 && material.id() <= 52) matType = MAT_TRANSLUCENT;
 			}
+			// Pack per-quad skylight (0..15) into normal.z using the same *4 integer encoding.
+			quadAttrs[qa - 1] += 4 * (Math.max(0, Math.min(15, skyLight)));
 			// Offset coplanar cutout overlays (e.g. grass_block_side_overlay) slightly outward along face normal
 			// so Vulkan Ray Query hits the biome-tinted overlay before the base face.
 			if (!isFluid && dir != null) {
@@ -252,7 +259,7 @@ public final class ChunkGeometryCollector {
 	public static void register() {
 		ClientChunkEvents.CHUNK_LOAD.register((level, chunk) -> {
 			synchronized (loaded) {
-				loaded.put(chunk.getPos().pack(), new Object());
+				loaded.computeIfAbsent(chunk.getPos().pack(), k -> new Object());
 			}
 		});
 		ClientChunkEvents.CHUNK_UNLOAD.register((level, chunk) -> {
@@ -280,17 +287,17 @@ public final class ChunkGeometryCollector {
 		return CURRENT.get() != null;
 	}
 
-	public static void addQuad(float x, float y, float z, BakedQuad quad, boolean isFluid, int tintRgb) {
+	public static void addQuad(float x, float y, float z, BakedQuad quad, boolean isFluid, int tintRgb, int skyLight) {
 		SectionBuilder builder = CURRENT.get();
 		if (builder == null || quad == null) {
 			return;
 		}
-		builder.addQuad(x, y, z, quad, null, isFluid, tintRgb);
+		builder.addQuad(x, y, z, quad, null, isFluid, tintRgb, skyLight);
 	}
 
 	public static void addIndigoQuad(float x, float y, float z, QuadView quad, int tintRgb) {
 		SectionBuilder builder = CURRENT.get();
-		if (builder != null) builder.addQuad(x, y, z, null, quad, false, tintRgb);
+		if (builder != null) builder.addQuad(x, y, z, null, quad, false, tintRgb, 15);
 	}
 
 	public static void endSection() {

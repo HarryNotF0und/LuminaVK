@@ -34,7 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * throttled per-frame builds, and deferred destruction to avoid destroying in-flight GPU resources.
  */
 public final class BlasManager {
-	private static final int MAX_BUILDS_PER_FRAME = 24;
+	private static final int MAX_BUILDS_PER_FRAME = 48;
 
 	private static final int INPUT_BUFFER_USAGE =
 		VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT

@@ -184,6 +184,36 @@ bool blocked(vec3 start, vec3 dir, float endT) {
     return traceAlphaAwareRay(q,true);
 }
 
+// Held-light occlusion skips translucent/fluid and emissive blocks (e.g. sea lantern/glowstone)
+// so standing on a glowing block never casts a dark shadow box from the player's held light.
+bool heldBlocked(vec3 start, vec3 dir, float endT) {
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, uTLAS, gl_RayFlagsTerminateOnFirstHitEXT, 0xff, start, 0.015, dir, endT);
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            int instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            int primId = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            QuadAttrBuffer attrs = QuadAttrBuffer(uInstanceAttrs.quadAttrAddrs[instIdx]);
+            uint meta = floatBitsToUint(attrs.data[(primId >> 1) * 3 + 2].w);
+            uint type = (meta >> 28u) & 7u;
+            uint emission = (meta >> 24u) & 0xFu;
+            if (emission > 0u || (type != MAT_SOLID && type != MAT_CUTOUT)) {
+                continue;
+            }
+            if (type == MAT_SOLID) {
+                rayQueryConfirmIntersectionEXT(rq);
+                continue;
+            }
+            vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            HitMaterial m = sampleHitMaterial(instIdx, primId, bary, 0.0);
+            if (m.alpha > 0.5) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
 // Includes solid, cutout (leaves), AND translucent (glass/ice) roofs so precipitation & ripples stop under any shelter.
 bool rainBlocked(vec3 start, float endT) {
     rayQueryEXT q;
@@ -207,7 +237,23 @@ vec3 localLight(vec3 p, vec3 n, vec4 source, vec4 color, float inset) {
             toFace.z / max(abs(dir.z), 1e-4)
         ) + 0.035;
     }
-    if (cosine <= 0.0 || (d > effectiveInset + 0.02 && blocked(p, dir, d - effectiveInset))) return vec3(0.0);
+    if (cosine <= 0.0) return vec3(0.0);
+    if (inset < 0.0) {
+        if (d > effectiveInset + 0.02 && blocked(p, dir, d - effectiveInset)) return vec3(0.0);
+    } else {
+        // Soft spherical emitter jitter (radius=0.30) turns hard held-light ledges into smooth penumbrae.
+        float fs = mod(uFrame.viewportAndFar.w, 64.0) * 0.61803399;
+        vec2 pxCoord = vec2(gl_GlobalInvocationID.xy);
+        float j0 = interleavedGradientNoise(pxCoord + vec2(3.7, 9.1) + fs * 19.0);
+        float j1 = interleavedGradientNoise(pxCoord * 1.41 + vec2(17.3, 5.9) + fs * 29.0);
+        float jPhi = 6.2831853 * j0;
+        float jZ = j1 * 2.0 - 1.0;
+        float jR = sqrt(max(0.0, 1.0 - jZ * jZ));
+        vec3 jitDelta = delta + vec3(jR * cos(jPhi), jZ, jR * sin(jPhi)) * 0.30;
+        float jitD = length(jitDelta);
+        vec3 jitDir = jitDelta / max(jitD, 1e-4);
+        if (jitD > effectiveInset + 0.02 && heldBlocked(p, jitDir, jitD - effectiveInset)) return vec3(0.0);
+    }
     return color.rgb*color.w*cosine*sq(1.-d2/sq(source.w))/(1.+.58*d2);
 }
 
@@ -215,7 +261,7 @@ vec3 illumination(vec3 p, vec3 n, float day, out float coverage) {
     coverage=0.;
     vec3 sum=vec3(0.);
     if(uFrame.moonAndHeld.w>0.) {
-        vec4 held=vec4(0.,-.94,0.,uFrame.handColorRadius.w);
+        vec4 held=vec4(0.,-0.25,0.,uFrame.handColorRadius.w);
         coverage=1.-smoothstep(.48,1.,length(held.xyz-p)/held.w);
         sum=localLight(p,n,held,vec4(uFrame.handColorRadius.rgb,uFrame.moonAndHeld.w),.12);
     }
@@ -255,7 +301,7 @@ vec3 radianceEx(vec3 start, vec3 dir, float day, float rough, float tMin, bool c
     rayQueryEXT q;
     rayQueryInitializeEXT(q, uTLAS, 0u, 0xff, start, tMin, dir, 112.0);
     if (!traceAlphaAwareRay(q, true)) {
-        if (uFrame.cameraAndPhase.w < 0.0) {
+        if (uFrame.cameraAndPhase.w < 0.0 && uFrame.cameraAndPhase.w != -2.0) {
             return vec3(0.04, 0.02, 0.045);
         }
         float skyVis = smoothstep(0.05, 0.45, skyMask);
@@ -556,21 +602,20 @@ vec3 underwaterSurface(vec3 v, float t, vec3 axis, float day, float surfaceSky) 
     float footprint = t * 1.5 / (uFrame.viewportAndFar.y * max(0.025, abs(abs(axis.y) > 0.5 ? v.y : dot(v, geometric))));
     if (abs(axis.y) > 0.5) {
         vec2 xz = pos.xz + uFrame.cameraAndPhase.xz;
-        vec2 slope = waveGrad(xz, time, footprint);
+        vec2 slope = waveGrad(xz, time, footprint) * 1.35;
         normal = normalize(vec3(-slope.x, 1.0, -slope.y)) * geometric.y;
     }
-    vec3 outAir = refract(v, normal, 1.333);
     vec3 refl = reflect(v, normal);
     refl = normalize(refl + geometric * max(0.0, 0.002 - dot(refl, geometric)));
     vec3 below = waterTransmission(pos + geometric * 0.005, refl, day, time, surfaceSky);
-    if (dot(outAir, outAir) > 1e-6) {
-        // Inside Snell's window: refract upward into the sky and world above.
-        vec3 above = radianceEx(pos - geometric * 0.015, normalize(outAir), day, 0.02, 0.002, true, surfaceSky);
-        float f = 0.04 + 0.96 * pow(1.0 - clamp(dot(-v, normal), 0.0, 1.0), 4.0);
-        return mix(above * vec3(0.76, 0.95, 1.0), below * 1.12, f);
+    // Use gentle refraction instead of extreme 1.333 fisheye so voxel shorelines stay natural underwater.
+    vec3 outAir = refract(v, normal, 1.08);
+    if (dot(outAir, outAir) < 1e-6) {
+        outAir = normalize(v + (normal - geometric) * 0.35);
     }
-    // Total internal reflection outside Snell's window.
-    return below * 1.15;
+    vec3 above = radianceEx(pos - geometric * 0.015, normalize(outAir), day, 0.02, 0.002, true, surfaceSky);
+    float f = 0.08 + 0.84 * pow(1.0 - clamp(dot(-v, normal), 0.0, 1.0), 2.8);
+    return mix(above * vec3(0.74, 0.94, 1.0), below * 1.15, f);
 }
 
 void main() {
@@ -691,31 +736,42 @@ void main() {
     float metal=id==30 ? 1. : 0.;
     float f0=id==31 ? .14 : .045;
     float aoMap=1., glow=0.;
-    if(matched && face.matType==MAT_SOLID && face.tile>0 && dist<36. && !glass) {
-        Tiles tiles=Tiles(uInstanceAttrs.tileAddress);
-        ivec2 texel=ivec2(face.localUv*64.);
-        int idx=(face.tile-1)*8192+texel.y*64+texel.x;
-        vec4 nm=unpackUnorm4x8(tiles.pixels[idx]);
-        vec4 spec=unpackUnorm4x8(tiles.pixels[idx+4096]);
-        float detail=1.-smoothstep(3.,14.,dist);
-        vec3 tangent=abs(N.y)>.9 ? vec3(1,0,0) : normalize(cross(vec3(0,1,0),N));
-        vec3 bitangent=cross(tangent,N);
-        // Offset the relief sample within this tile, fading at grazing angles and at distance.
-        if(detail>.0 && nm.a<.999) {
-            vec2 slope=vec2(dot(viewDir,tangent),dot(viewDir,bitangent))/max(.38,-dot(viewDir,N));
-            vec2 offset=slope*(1.-nm.a)*.035*detail;
-            texel=ivec2(clamp(face.localUv+offset,0.,.99999)*64.);
-            idx=(face.tile-1)*8192+texel.y*64+texel.x;
-            nm=unpackUnorm4x8(tiles.pixels[idx]);
-            spec=unpackUnorm4x8(tiles.pixels[idx+4096]);
-        }
-        N=normalize(N+(tangent*(nm.r*2.-1.)+bitangent*(nm.g*2.-1.))*detail*.48);
-        aoMap=mix(1.,nm.b,detail);
-        float mapWeight=1.-smoothstep(14.,36.,dist);
-        gloss=mix(gloss,spec.r,mapWeight);
-        metal=mix(metal,step(229.5/255.,spec.g),mapWeight);
-        f0=mix(f0,metal>.5 ? .85 : clamp(spec.g,.02,.35),mapWeight);
-        glow=spec.a<.999 ? spec.a*mapWeight : 0.;
+    if (matched && face.matType == MAT_SOLID && face.tile > 0 && dist < 36.0 && !glass) {
+        Tiles tiles = Tiles(uInstanceAttrs.tileAddress);
+        // Align PBR sampling to Minecraft's 16x16 texel grid (no unaligned sliding POM) so relief
+        // stays crisp and faithful to vanilla textures (e.g. sand, dirt, stone, planks).
+        ivec2 p16 = clamp(ivec2(face.localUv * 16.0), ivec2(0), ivec2(15));
+        int tileBase = (face.tile - 1) * 8192;
+        int x0 = p16.x * 4 + 1;
+        int y0 = p16.y * 4 + 1;
+        int i00 = tileBase + y0 * 64 + x0;
+        int i10 = i00 + 1;
+        int i01 = i00 + 64;
+        int i11 = i01 + 1;
+        vec4 nm = 0.25 * (
+            unpackUnorm4x8(tiles.pixels[i00]) +
+            unpackUnorm4x8(tiles.pixels[i10]) +
+            unpackUnorm4x8(tiles.pixels[i01]) +
+            unpackUnorm4x8(tiles.pixels[i11])
+        );
+        vec4 spec = 0.25 * (
+            unpackUnorm4x8(tiles.pixels[i00 + 4096]) +
+            unpackUnorm4x8(tiles.pixels[i10 + 4096]) +
+            unpackUnorm4x8(tiles.pixels[i01 + 4096]) +
+            unpackUnorm4x8(tiles.pixels[i11 + 4096])
+        );
+        float detail = 1.0 - smoothstep(4.0, 18.0, dist);
+        vec3 tangent = abs(N.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : normalize(cross(vec3(0.0, 1.0, 0.0), N));
+        vec3 bitangent = cross(tangent, N);
+        N = normalize(N + (tangent * (nm.r * 2.0 - 1.0) + bitangent * (nm.g * 2.0 - 1.0)) * (detail * 0.18));
+        aoMap = mix(1.0, nm.b, detail * 0.45);
+        float mapWeight = 1.0 - smoothstep(14.0, 36.0, dist);
+        float specMetal = step(229.5 / 255.0, spec.g);
+        float specGloss = (id == 0 && specMetal < 0.5) ? min(spec.r, 0.22) : spec.r;
+        gloss = mix(gloss, specGloss, mapWeight);
+        metal = mix(metal, specMetal, mapWeight);
+        f0 = mix(f0, metal > 0.5 ? 0.85 : clamp(spec.g, 0.02, 0.35), mapWeight);
+        glow = spec.a < 0.999 ? spec.a * mapWeight : 0.0;
     }
     vec3 sunDir = normalize(uFrame.sunDirAndRain.xyz);
     float sunDay = smoothstep(-0.08, 0.2, sunDir.y) * (1.0 - weatherOvercast() * 0.65);
@@ -859,15 +915,16 @@ void main() {
             lit += glintCol * ringGlint * 0.20;
         }
     }
-    if(gloss>.28 && dist<96.) {
-        float rough=sq(1.-gloss);
-        vec3 r=reflect(viewDir,N);
-        vec3 refl=buildOrthonormalDirection(r,n0*rough*rough,n1);
-        vec3 F=mix(vec3(f0),clamp(sqrt(albedo),.12,1.),metal);
-        F=mix(F,vec3(1.),pow(1.-clamp(dot(N,-viewDir),0.,1.),5.));
-        vec3 reflected=radianceEx(origin,refl,sunDay,rough,0.002,false,matched ? face.sky : 1.0);
-        float spec=pow(max(dot(r,lightDir),0.),mix(12.,450.,gloss))*shadow*sunDay;
-        lit=mix(lit,reflected+sunColor*spec*2.,F*gloss*gloss);
+    if (gloss > 0.34 && dist < 96.0) {
+        float rough = sq(1.0 - gloss);
+        vec3 r = reflect(viewDir, N);
+        vec3 refl = buildOrthonormalDirection(r, n0 * rough * rough, n1);
+        vec3 F = mix(vec3(f0), clamp(sqrt(albedo), 0.12, 1.0), metal);
+        F = mix(F, vec3(1.0), pow(1.0 - clamp(dot(N, -viewDir), 0.0, 1.0), 5.0));
+        vec3 reflected = radianceEx(origin, refl, sunDay, rough, 0.002, false, matched ? face.sky : 1.0);
+        float spec = pow(max(dot(r, lightDir), 0.0), mix(12.0, 450.0, gloss)) * shadow * sunDay;
+        float glossMask = smoothstep(0.34, 0.62, gloss);
+        lit = mix(lit, reflected + sunColor * spec * 2.0, F * gloss * gloss * glossMask);
     }
     }
     if (overworld && strength > 0.03)

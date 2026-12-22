@@ -1,0 +1,41 @@
+# Gradle / Java build outputs
+.gradle/
+build/
+out/
+*.class
+*.jar
+!gradle/wrapper/gradle-wrapper.jar
+
+# Minecraft dev runtime directory (worlds, screenshots, logs, Streamline DLLs)
+run/
+
+# Native CMake builds & third-party Streamline SDK
+native/build/
+native/third_party/
+native/**/build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.zip
+
+# IDE & editor files
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.eclipse/
+.classpath
+.project
+.settings/
+bin/
+
+# OS & crash logs
+.DS_Store
+Thumbs.db
+hs_err_pid*.log
+replay_pid*.log
+*.log
+*.tmp

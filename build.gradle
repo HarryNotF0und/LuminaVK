@@ -1,0 +1,88 @@
+plugins {
+	id 'net.fabricmc.fabric-loom' version "${loom_version}"
+	id 'java'
+}
+
+version = project.mod_version
+group = project.maven_group
+
+base {
+	archivesName = project.archives_base_name
+}
+
+repositories {
+	mavenCentral()
+}
+
+def enableValidation = (findProperty('luminavk.validation') ?: 'true').toString().toBoolean()
+def enableAutoTest = (findProperty('luminavk.autotest') ?: 'false').toString().toBoolean()
+def vulkanSdkPath = System.getenv('VULKAN_SDK') ?: 'C:\\VulkanSDK\\1.4.370.0'
+def vulkanLayerDir = "${vulkanSdkPath}\\Bin"
+
+loom {
+	mods {
+		"luminavk" {
+			sourceSet sourceSets.main
+		}
+	}
+
+	runs {
+		client {
+			if (enableAutoTest) {
+				vmArg '-Dluminavk.autotest=true'
+			}
+			if (enableValidation) {
+				environmentVariable 'VK_INSTANCE_LAYERS', 'VK_LAYER_KHRONOS_validation'
+				environmentVariable 'VK_LOADER_LAYERS_DISABLE', 'VK_LAYER_RTSS,VK_LAYER_OBS_HOOK,VK_LAYER_VALVE_steam_overlay,VK_LAYER_VALVE_steam_fossilize,VK_LAYER_NV_present'
+				environmentVariable 'VK_ADD_LAYER_PATH', vulkanLayerDir
+				environmentVariable 'VK_LAYER_PATH', vulkanLayerDir
+				environmentVariable 'VK_KHRONOS_VALIDATION_DEBUG_ACTION', 'VK_DBG_LAYER_ACTION_LOG_MSG'
+				environmentVariable 'VK_KHRONOS_VALIDATION_REPORT_FLAGS', 'error,warn,perf'
+				environmentVariable 'VK_KHRONOS_VALIDATION_LOG_FILENAME', 'stdout'
+				environmentVariable 'VK_LOADER_DEBUG', 'warn,error'
+			}
+		}
+	}
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+
+	def modMenuJar = file('C:/Users/SiO2-/AppData/Roaming/CubeLaunch/instances/26.4.1 Fabric/minecraft/mods/modmenu-22.0.0-rc.3.jar')
+	if (modMenuJar.exists()) {
+		compileOnly files(modMenuJar)
+	}
+
+	// Minecraft 26.4.1 natively bundles LWJGL 3.4.3-mojang modules including:
+	// lwjgl-vulkan, lwjgl-shaderc, lwjgl-vma, and lwjgl-spvc.
+	// Using Mojang's bundled version avoids ABI/native mismatches.
+}
+
+processResources {
+	def version = project.mod_version
+	inputs.property "version", version
+
+	filesMatching("fabric.mod.json") {
+		expand "version": version
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 25
+	it.options.encoding = 'UTF-8'
+}
+
+java {
+	toolchain {
+		languageVersion = JavaLanguageVersion.of(25)
+	}
+	withSourcesJar()
+	sourceCompatibility = JavaVersion.VERSION_25
+	targetCompatibility = JavaVersion.VERSION_25
+}
+
+jar {
+	inputs.property "projectName", project.name
+}

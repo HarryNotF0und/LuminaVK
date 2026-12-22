@@ -1,0 +1,17 @@
+{
+	"required": true,
+	"package": "com.luminavk.mixin",
+	"compatibilityLevel": "JAVA_25",
+	"client": [
+		"VulkanInstanceMixin",
+		"VulkanFeatureSetsMixin",
+		"VulkanDeviceMixin",
+		"VulkanCommandEncoderAccessor",
+		"GameRendererMixin",
+		"SectionCompilerMixin",
+		"SectionBufferBuilderMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}

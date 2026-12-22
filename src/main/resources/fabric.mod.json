@@ -1,0 +1,29 @@
+{
+	"schemaVersion": 1,
+	"id": "luminavk",
+	"version": "${version}",
+	"name": "LuminaVK",
+	"description": "Native Vulkan Hardware Ray Tracing + DLSS mod for Minecraft 26.4.1",
+	"authors": [
+		"SiO2-"
+	],
+	"license": "All Rights Reserved",
+	"environment": "client",
+	"entrypoints": {
+		"client": [
+			"com.luminavk.LuminaVkClient"
+		],
+		"modmenu": [
+			"com.luminavk.config.LuminaModMenuIntegration"
+		]
+	},
+	"mixins": [
+		"luminavk.mixins.json"
+	],
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.4.1",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}

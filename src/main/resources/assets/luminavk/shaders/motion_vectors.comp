@@ -11,23 +11,84 @@ layout(std140, set = 0, binding = 1) uniform FrameUBO {
     vec4 jitterData;         // xy = currJitterNdc, zw = prevJitterNdc
     vec4 viewportAndFar;     // xy = width,height, z = depthFar, w = frameIndex
     vec4 sunDirAndRain;      // xyz = sunDirWorld, w = rainStrength
+    vec4 moonAndHeld;
+    vec4 cameraAndPhase;
 } uFrame;
+
+layout(set=0,binding=3,rgba16f) uniform image2D skyOut;
+layout(set=0,binding=4) uniform sampler2D sceneColor;
+shared float logLuma[64];
+
+// The sky lookup only reads rows 63..127. Reserve texel (0,0) for exposure.
+void meterScene() {
+    uint i = gl_LocalInvocationIndex;
+    float value=0.;
+    for(int y=0;y<2;y++) for(int x=0;x<2;x++) {
+        vec2 uv=(vec2(gl_LocalInvocationID.xy)*2.+vec2(x,y)+.5)/16.;
+        vec3 c=pow(max(textureLod(sceneColor,uv,0.).rgb,vec3(.001)),vec3(2.2));
+        value+=log2(max(dot(c,vec3(.2126,.7152,.0722)),.001));
+    }
+    logLuma[i]=value;
+    barrier();
+    for(uint stride=32u;stride>0u;stride>>=1u) {
+        if(i<stride) logLuma[i]+=logLuma[i+stride];
+        barrier();
+    }
+    if(i==0u) {
+        float base=mix(2.2,.86,smoothstep(-.1,.25,uFrame.sunDirAndRain.y));
+        float g=exp2(logLuma[0]/256.)*base;
+        float adapt=g>.38 ? pow(.38/g,.8) : g<.16 ? pow(.16/g,.45) : 1.;
+        // Vanilla metering sees placed lamps but cannot see light added by RT.
+        // Constrain adaptation at night to avoid a gain jump when placing a torch.
+        float daylight=smoothstep(-.12,.24,uFrame.sunDirAndRain.y);
+        float target=base*mix(clamp(adapt,.96,1.04),clamp(adapt,.55,1.45),daylight);
+        vec2 prev=imageLoad(skyOut,ivec2(0)).rg;
+        float time=mod(uFrame.cameraDeltaAndTime.w,4.);
+        float k=1.-exp(-clamp(mod(time-prev.y,4.),1./240.,1.)*2.5);
+        if(prev.x<=0. || uFrame.viewportAndFar.w==0.) k=1.;
+        imageStore(skyOut,ivec2(0),vec4(mix(prev.x,target,k),time,0,0));
+    }
+}
+const float PI = 3.14159265;
+float sq(float x) { return x*x; }
+#include "skymodel.glsl"
+
+// LuminaRT shadowcomp_b: the horizon is halfway up the non-linear elevation axis.
+void bakeSky(ivec2 p) {
+    vec2 uv = vec2(p) / 127.0;
+    float s = uv.y * 2.0 - 1.0;
+    float e = sign(s) * s * s * PI * 0.5;
+    vec3 v = vec3(cos(e)*cos(uv.x*PI), sin(e), cos(e)*sin(uv.x*PI));
+    vec3 sun = vec3(length(uFrame.sunDirAndRain.xz), uFrame.sunDirAndRain.y, 0);
+    vec3 c = 16.0 * atmScatter(v, sun);
+    float full = abs(uFrame.cameraAndPhase.w - 4.0) * 0.25;
+    if (sun.y < 0.1) c += 0.04 * mix(0.25,1.0,full) * atmScatter(v,-sun) * vec3(0.8,0.9,1.15);
+    c += vec3(0.0006,0.0009,0.0016);
+    c /= 1.0 + 0.45 * dot(c,vec3(0.2126,0.7152,0.0722));
+    imageStore(skyOut,p,vec4(c,1));
+}
 
 layout(set = 0, binding = 2, rg16f) uniform writeonly image2D outMotionVectors;
 
 void main() {
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (all(equal(gl_WorkGroupID.xy,uvec2(0)))) meterScene();
+    if (px.x < 128 && px.y < 65 && uFrame.cameraAndPhase.w >= 0.0)
+        bakeSky(px + ivec2(0,63));
     ivec2 size = ivec2(uFrame.viewportAndFar.xy);
     if (px.x >= size.x || px.y >= size.y) {
         return;
     }
 
     vec2 uv = (vec2(px) + 0.5) / vec2(size);
-    float depth = textureLod(uDepth, uv, 0.0).r;
+    ivec2 sourceSize = textureSize(uDepth, 0);
+    ivec2 source = min(ivec2(uv * sourceSize), sourceSize - 1);
+    vec2 sampleUv = (vec2(source) + .5) / vec2(sourceSize);
+    float depth = texelFetch(uDepth, source, 0).r;
 
     // RenderPearl (MC 26.4.1 Vulkan) uses Reversed-Z [0, 1] where far/sky is 0.0 and near is 1.0.
     // Undo current frame's sub-pixel jitter before reprojection.
-    vec2 ndcXY = uv * 2.0 - 1.0 - uFrame.jitterData.xy;
+    vec2 ndcXY = sampleUv * 2.0 - 1.0 - uFrame.jitterData.xy;
     vec4 worldRel = uFrame.invCurrViewProj * vec4(ndcXY, depth, 1.0);
     if (abs(worldRel.w) < 1e-6) {
         imageStore(outMotionVectors, px, vec4(0.0));
@@ -44,8 +105,8 @@ void main() {
     }
 
     vec2 prevNdc = prevClip.xy / prevClip.w;
-    vec2 prevUv = (prevNdc + uFrame.jitterData.zw) * 0.5 + 0.5;
-    vec2 motion = prevUv - uv;
+    // Streamline expects motionVectorsJittered=false. RT adds the sample offsets separately.
+    vec2 motion = (prevNdc - ndcXY) * 0.5;
 
     // Guard against NaN / Inf values when crossing behind the camera plane.
     if (any(isnan(motion)) || any(isinf(motion))) {

@@ -64,6 +64,9 @@ public final class LuminaVkFeatures {
 
 	public static java.util.List<FeatureSet> optionalNativeHookFeatureSets() {
 		java.util.List<FeatureSet> sets = new java.util.ArrayList<>();
+		sets.add(new FeatureSet("LuminaVK DLSS storage writes", Set.of(), Set.of(
+			new VulkanFeature(VulkanFeatureSets.VK10_FEATURES_STRUCT, "shaderStorageImageWriteWithoutFormat")
+		)));
 		java.util.Set<String> seen = new java.util.LinkedHashSet<>();
 
 		// RenderPearl calls optionalFeatureSets() BEFORE VulkanInstance.<init> triggers sl_init,

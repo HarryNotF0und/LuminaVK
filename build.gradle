@@ -30,6 +30,10 @@ loom {
 		client {
 			if (enableAutoTest) {
 				vmArg '-Dluminavk.autotest=true'
+				if (project.hasProperty('luminavk.lightingTest')) {
+					vmArg '-Dluminavk.lightingTest=true'
+					programArgs '--width', '1600', '--height', '900'
+				}
 			}
 			if (enableValidation) {
 				environmentVariable 'VK_INSTANCE_LAYERS', 'VK_LAYER_KHRONOS_validation'

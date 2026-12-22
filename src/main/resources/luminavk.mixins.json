@@ -8,7 +8,11 @@
 		"VulkanDeviceMixin",
 		"VulkanCommandEncoderAccessor",
 		"GameRendererMixin",
+		"LevelRendererMixin",
 		"SectionCompilerMixin",
+		"IndigoTerrainMixin",
+		"IndigoBlockMixin",
+		"FluidRendererMixin",
 		"SectionBufferBuilderMixin"
 	],
 	"injectors": {

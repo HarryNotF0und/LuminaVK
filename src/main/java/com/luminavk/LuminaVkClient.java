@@ -22,6 +22,7 @@ public class LuminaVkClient implements ClientModInitializer {
 	public void onInitializeClient() {
 		LOGGER.info("[LuminaVK] Initializing Phase 0 for Minecraft 26.4.1");
 		com.luminavk.config.LuminaConfig.loadAndApply();
+		com.luminavk.rt.ChunkGeometryCollector.register();
 		checkVulkan();
 		checkShaderc();
 		checkVma();

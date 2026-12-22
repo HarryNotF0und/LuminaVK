@@ -15,7 +15,10 @@ import java.nio.ByteBuffer;
  */
 public final class FrameMotionState {
 	/** Size in bytes of GLSL std140 {@code FrameUBO}. */
-	public static final int UBO_SIZE_BYTES = 192;
+	public static final int UBO_SIZE_BYTES = 240;
+	private static float phase = -1f;
+	private static final Vector3f moonDirection = new Vector3f();
+	private static HandLight heldLight = HandLight.OFF;
 
 	private static final Matrix4f currProj = new Matrix4f();
 	private static final Matrix4f currViewRot = new Matrix4f();
@@ -113,12 +116,32 @@ public final class FrameMotionState {
 	}
 
 	public static void updateLevelState(LevelRenderState levelState) {
+		var client = net.minecraft.client.Minecraft.getInstance();
+		var player = client.player;
+		heldLight = HandLight.OFF;
+		if (player != null && client.options.getCameraType().isFirstPerson()) {
+			var main = HandLight.of(player.getMainHandItem());
+			var off = HandLight.of(player.getOffhandItem());
+			heldLight = main.power() >= off.power() ? main : off;
+		}
+		moonDirection.zero();
+		phase = -1f;
 		if (levelState == null || levelState.skyRenderState == null) {
 			return;
 		}
 		SkyRenderState sky = levelState.skyRenderState;
+		if (sky.skybox == net.minecraft.world.level.dimension.DimensionType.Skybox.END) phase = -3f;
+		if (sky.skybox == net.minecraft.world.level.dimension.DimensionType.Skybox.NONE) phase = -4f;
 		float angle = sky.sunAngle;
-		sunDirection.set((float) -Math.sin(angle), (float) Math.cos(angle), 0.22f).normalize();
+		sunDirection.set((float) -Math.sin(angle), (float) Math.cos(angle), 0f);
+		if (sky.skybox == net.minecraft.world.level.dimension.DimensionType.Skybox.OVERWORLD) {
+			moonDirection.set((float) -Math.sin(sky.moonAngle), (float) Math.cos(sky.moonAngle), 0f);
+			if (levelState.cameraRenderState != null && levelState.cameraRenderState.fogType == net.minecraft.world.level.material.FogType.NONE) {
+				phase = sky.moonPhase == null ? 0f : sky.moonPhase.index();
+			} else if (levelState.cameraRenderState != null && levelState.cameraRenderState.fogType == net.minecraft.world.level.material.FogType.WATER) {
+				phase = -2f;
+			}
+		}
 		// Clamp safely in case sky state resets to 0.
 		rainStrength = Math.max(0.0f, Math.min(1.0f, 1.0f - sky.rainBrightness));
 	}
@@ -148,13 +171,25 @@ public final class FrameMotionState {
 		buffer.putFloat(160, (float) Math.max(1, viewportWidth));
 		buffer.putFloat(164, (float) Math.max(1, viewportHeight));
 		buffer.putFloat(168, depthFar);
-		buffer.putFloat(172, (float) (frameIndex & 0xFFFF));
+		buffer.putFloat(172, resetThisFrame ? 0.0f : (float) (frameIndex & 0xFFFF));
 
 		// vec4 sunDirAndRain (176..191)
 		buffer.putFloat(176, sunDirection.x);
 		buffer.putFloat(180, sunDirection.y);
 		buffer.putFloat(184, sunDirection.z);
 		buffer.putFloat(188, rainStrength);
+		buffer.putFloat(192, moonDirection.x);
+		buffer.putFloat(196, moonDirection.y);
+		buffer.putFloat(200, moonDirection.z);
+		buffer.putFloat(204, heldLight.power() / 6f);
+		buffer.putFloat(208, (float) prevCamX);
+		buffer.putFloat(212, (float) prevCamY);
+		buffer.putFloat(216, (float) prevCamZ);
+		buffer.putFloat(220, phase);
+		buffer.putFloat(224, heldLight.red());
+		buffer.putFloat(228, heldLight.green());
+		buffer.putFloat(232, heldLight.blue());
+		buffer.putFloat(236, heldLight.radius());
 	}
 
 	/**

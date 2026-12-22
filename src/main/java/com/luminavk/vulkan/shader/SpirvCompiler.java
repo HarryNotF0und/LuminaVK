@@ -37,6 +37,11 @@ public final class SpirvCompiler {
 	 */
 	public static ByteBuffer compileResource(String resourcePath, int shaderKind) {
 		String source = readResource(resourcePath);
+		for (String name : new String[]{"skymodel", "sky", "water", "dimensions"}) {
+			String directive = "#include \"" + name + ".glsl\"";
+			if (source.contains(directive)) source = source.replace(directive,
+				readResource("/assets/luminavk/shaders/" + name + ".glsl"));
+		}
 		return compileSource(source, resourcePath, shaderKind);
 	}
 

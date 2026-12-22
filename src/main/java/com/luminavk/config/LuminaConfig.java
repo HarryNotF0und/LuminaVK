@@ -116,8 +116,7 @@ public final class LuminaConfig {
 		if (ignoreJvmOverride || !hasJvmOverride) {
 			DlssMode.setActiveMode(parseDlssMode(this.dlssMode));
 		}
-		LuminaPostPipeline.setEnabled(this.postProcessingEnabled);
-		LuminaPostPipeline.setRayTracingPassEnabled(this.rayTracingEnabled);
+		LuminaPostPipeline.configure(this.postProcessingEnabled, this.rayTracingEnabled);
 		CameraJitter.setEnabled(this.cameraJitterEnabled);
 		DlssMode.setRayReconstructionEnabled(this.rayReconstructionEnabled);
 		DlssMode.setFrameGenerationEnabled(this.frameGenerationEnabled);

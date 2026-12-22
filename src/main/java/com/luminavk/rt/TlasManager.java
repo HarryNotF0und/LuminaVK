@@ -47,6 +47,8 @@ public final class TlasManager {
 
 	private static final Slot[] slots = new Slot[FRAMES_IN_FLIGHT];
 	private static boolean initialized;
+	private static RtAllocator.GpuBuffer tiles;
+	private static final LightGrid lights = new LightGrid();
 	private static int lastInstanceCount;
 
 	private static final class Slot {
@@ -55,6 +57,10 @@ public final class TlasManager {
 		RtAllocator.GpuBuffer tlasBuffer;
 		RtAllocator.GpuBuffer scratchBuffer;
 		long tlasHandle;
+		long revision;
+		Vec3 camera;
+		long lightTick = Long.MIN_VALUE;
+		int instanceCount;
 	}
 
 	private TlasManager() {
@@ -110,7 +116,7 @@ public final class TlasManager {
 				instBytes, INSTANCE_BUFFER_USAGE, Vma.VMA_MEMORY_USAGE_CPU_TO_GPU, true, "LuminaVK TLAS Instances " + i
 			);
 			s.attrAddrBuffer = RtAllocator.createBuffer(
-				(long) MAX_INSTANCES * Long.BYTES,
+				LightGrid.BYTES,
 				VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 				Vma.VMA_MEMORY_USAGE_CPU_TO_GPU,
 				true,
@@ -143,6 +149,7 @@ public final class TlasManager {
 			slots[i] = s;
 		}
 
+		tiles = BlockMaterial.upload(SCRATCH_USAGE);
 		initialized = true;
 		LuminaVkClient.LOGGER.info(
 			"[LuminaVK][RT] TlasManager initialized (maxInstances={}, tlasSize={} KB, scratchSize={} KB)",
@@ -165,15 +172,30 @@ public final class TlasManager {
 		}
 
 		Slot slot = slots[Math.floorMod(slotIndex, FRAMES_IN_FLIGHT)];
+		var level = net.minecraft.client.Minecraft.getInstance().level;
+		long tick = level == null ? 0 : level.getGameTime();
+		ByteBuffer attrAddrBytes = MemoryUtil.memByteBuffer(slot.attrAddrBuffer.mappedPtr, LightGrid.BYTES);
+		// Instance transforms are camera-relative. Rotation alone does not invalidate them.
+		if (slot.revision == BlasManager.revision() && camPos.equals(slot.camera)) {
+			if (slot.lightTick != tick) {
+				lights.begin();
+				for (var blas : blases)
+					for (var lamp : blas.lamps) lights.add(attrAddrBytes, camPos, lamp);
+				lights.addEntities(attrAddrBytes, camPos);
+				lights.finish(attrAddrBytes, tiles.deviceAddress);
+				RtAllocator.flush(slot.attrAddrBuffer, LightGrid.OFFSET, LightGrid.BYTES - LightGrid.OFFSET);
+				slot.lightTick = tick;
+			}
+			lastInstanceCount = slot.instanceCount;
+			return slot.tlasHandle;
+		}
 		ByteBuffer instBytes = MemoryUtil.memByteBuffer(
 			slot.instanceBuffer.mappedPtr,
 			MAX_INSTANCES * VkAccelerationStructureInstanceKHR.SIZEOF
 		);
-		ByteBuffer attrAddrBytes = MemoryUtil.memByteBuffer(
-			slot.attrAddrBuffer.mappedPtr,
-			MAX_INSTANCES * Long.BYTES
-		);
 
+
+		lights.begin();
 		int count = 0;
 		for (BlasManager.SectionBlas blas : blases) {
 			if (count >= MAX_INSTANCES) {
@@ -211,6 +233,8 @@ public final class TlasManager {
 			// accelerationStructureReference (uint64_t)
 			instBytes.putLong(offset + 56, blas.deviceAddress);
 			// Record matching BDA to per-section QuadAttr buffer indexed by instanceCustomIndex.
+			if (dx * dx + dy * dy + dz * dz < 10000)
+				for (var lamp : blas.lamps) lights.add(attrAddrBytes, camPos, lamp);
 			attrAddrBytes.putLong(count * Long.BYTES, blas.quadAttrBuffer.deviceAddress);
 			count++;
 		}
@@ -221,7 +245,10 @@ public final class TlasManager {
 		}
 
 		RtAllocator.flush(slot.instanceBuffer, 0L, (long) count * VkAccelerationStructureInstanceKHR.SIZEOF);
-		RtAllocator.flush(slot.attrAddrBuffer, 0L, (long) count * Long.BYTES);
+		lights.addEntities(attrAddrBytes, camPos);
+		slot.lightTick = tick;
+		lights.finish(attrAddrBytes, tiles.deviceAddress);
+		RtAllocator.flush(slot.attrAddrBuffer, 0L, LightGrid.BYTES);
 
 		VkAccelerationStructureGeometryInstancesDataKHR instData =
 			VkAccelerationStructureGeometryInstancesDataKHR.calloc(stack)
@@ -254,6 +281,9 @@ public final class TlasManager {
 				.transformOffset(0);
 
 		KHRAccelerationStructure.vkCmdBuildAccelerationStructuresKHR(cmd, buildInfo, stack.pointers(rangeInfo.address()));
+		slot.revision = BlasManager.revision();
+		slot.camera = camPos;
+		slot.instanceCount = count;
 		return slot.tlasHandle;
 	}
 
@@ -263,7 +293,7 @@ public final class TlasManager {
 	}
 
 	public static long getAttrAddrBufferSize() {
-		return (long) MAX_INSTANCES * Long.BYTES;
+		return LightGrid.BYTES;
 	}
 
 	public static int getLastInstanceCount() {
@@ -293,6 +323,8 @@ public final class TlasManager {
 			slots[i] = null;
 		}
 		lastInstanceCount = 0;
+		RtAllocator.destroyBuffer(tiles);
+		tiles = null;
 		initialized = false;
 		LuminaVkClient.LOGGER.info("[LuminaVK][RT] TlasManager destroyed");
 	}

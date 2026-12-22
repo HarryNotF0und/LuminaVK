@@ -17,6 +17,9 @@ layout(std140, set = 0, binding = 4) uniform FrameUBO {
     vec4 jitterData;         // xy = currJitterNdc, zw = prevJitterNdc
     vec4 viewportAndFar;     // xy = width,height, z = depthFar, w = frameIndex
     vec4 sunDirAndRain;      // xyz = sunDirWorld, w = rainStrength
+    vec4 moonAndHeld;
+    vec4 cameraAndPhase;
+    vec4 handColorRadius;
 } uFrame;
 
 layout(set = 0, binding = 5) uniform accelerationStructureEXT uTLAS;
@@ -24,7 +27,10 @@ layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D outRTLighting;
 layout(set = 0, binding = 7) uniform sampler2D uBlockAtlas;
 
 layout(std430, set = 0, binding = 8) readonly buffer InstanceAttrTable {
-    uint64_t quadAttrAddrs[];
+    uint64_t quadAttrAddrs[4096];
+    uint64_t tileAddress;
+    uint64_t padding;
+    vec4 lamps[4096];
 } uInstanceAttrs;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer QuadAttrBuffer {
@@ -33,11 +39,20 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Qu
 };
 
 const float PI = 3.14159265;
+layout(set=0,binding=9) uniform sampler2D uSky;
+#include "sky.glsl"
+#include "water.glsl"
+const uint MAT_FLUID = 3u;
 const uint MAT_SOLID = 0u;
 const uint MAT_CUTOUT = 1u;
 const uint MAT_TRANSLUCENT = 2u;
 
+layout(buffer_reference, std430, buffer_reference_align=4) readonly buffer Tiles { uint pixels[]; };
+
 struct HitMaterial {
+    int id;
+    int tile;
+    vec2 localUv;
     vec3 albedo;
     float alpha;
     vec3 normal;
@@ -53,8 +68,8 @@ vec3 toLinear(vec3 c) {
     return pow(max(c, vec3(0.0)), vec3(2.2));
 }
 
-vec3 reconstructPosRel(vec2 uv, float depth) {
-    vec2 ndcXY = uv * 2.0 - 1.0 - uFrame.jitterData.xy;
+vec3 reconstructPosRel(vec2 sampleUv, float depth) {
+    vec2 ndcXY = sampleUv * 2.0 - 1.0 - uFrame.jitterData.xy;
     vec4 w = uFrame.invCurrViewProj * vec4(ndcXY, depth, 1.0);
     return w.xyz / max(w.w, 1e-6);
 }
@@ -70,6 +85,9 @@ vec3 buildOrthonormalDirection(vec3 n, float u1, float u2) {
 
 HitMaterial sampleHitMaterial(int instanceIdx, int primId, vec2 bary, float mip) {
     HitMaterial mat;
+    mat.id=0;
+    mat.tile=0;
+    mat.localUv=vec2(0.);
     mat.albedo = vec3(0.5);
     mat.alpha = 1.0;
     mat.normal = vec3(0.0, 1.0, 0.0);
@@ -99,8 +117,15 @@ HitMaterial sampleHitMaterial(int instanceIdx, int primId, vec2 bary, float mip)
     ) / 255.0;
     mat.emission = float((packedMeta >> 24u) & 0xFu) / 15.0;
     mat.matType = (packedMeta >> 28u) & 0x7u;
-    mat.normal = nMeta.xyz;
+    mat.tile=int(round(nMeta.x*.25));
+    mat.id=int(round(nMeta.y*.25));
+    mat.normal=nMeta.xyz-vec3(4*mat.tile,4*mat.id,0);
 
+    if(mat.matType==MAT_FLUID && mat.id==10) {
+        // Even indirect bounces should be independent of the animated water atlas.
+        mat.albedo=vec3(.014,.065,.083);
+        return mat;
+    }
     vec2 uv0 = uv01.xy;
     vec2 uv1 = uv01.zw;
     vec2 uv2 = uv23.xy;
@@ -114,8 +139,11 @@ HitMaterial sampleHitMaterial(int instanceIdx, int primId, vec2 bary, float mip)
     }
 
     vec4 tex = textureLod(uBlockAtlas, hitUv, mip);
+    vec2 lo=min(min(uv0,uv1),min(uv2,uv3));
+    vec2 hi=max(max(uv0,uv1),max(uv2,uv3));
+    mat.localUv=clamp((hitUv-lo)/max(hi-lo,vec2(1e-7)),0.,.99999);
     mat.alpha = tex.a;
-    mat.albedo = toLinear(tex.rgb * tint);
+    mat.albedo = toLinear(tex.rgb * tint.bgr);
     return mat;
 }
 
@@ -124,20 +152,201 @@ bool traceAlphaAwareRay(rayQueryEXT rq, bool skipTranslucent) {
         if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
             int instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
             int primId = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            // Only cutouts need an atlas fetch during traversal.
+            QuadAttrBuffer attrs = QuadAttrBuffer(uInstanceAttrs.quadAttrAddrs[instIdx]);
+            uint type = (floatBitsToUint(attrs.data[(primId >> 1) * 3 + 2].w) >> 28u) & 7u;
+            if (type != MAT_CUTOUT) {
+                if (type == MAT_SOLID || !skipTranslucent) rayQueryConfirmIntersectionEXT(rq);
+                continue;
+            }
             vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
             HitMaterial m = sampleHitMaterial(instIdx, primId, bary, 0.0);
-            if (m.matType == MAT_SOLID) {
-                rayQueryConfirmIntersectionEXT(rq);
-            } else if (m.matType == MAT_CUTOUT) {
-                if (m.alpha > 0.5) {
-                    rayQueryConfirmIntersectionEXT(rq);
-                }
-            } else if (!skipTranslucent) {
+            if (m.alpha > 0.5) {
                 rayQueryConfirmIntersectionEXT(rq);
             }
         }
     }
     return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
+HitMaterial committed(rayQueryEXT q, float mip) {
+    return sampleHitMaterial(rayQueryGetIntersectionInstanceCustomIndexEXT(q,true),
+        rayQueryGetIntersectionPrimitiveIndexEXT(q,true),rayQueryGetIntersectionBarycentricsEXT(q,true),mip);
+}
+
+bool blocked(vec3 start, vec3 dir, float endT) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q,uTLAS,gl_RayFlagsTerminateOnFirstHitEXT,0xff,start,.015,dir,endT);
+    return traceAlphaAwareRay(q,true);
+}
+
+vec3 localLight(vec3 p, vec3 n, vec4 source, vec4 color, float inset) {
+    vec3 delta=source.xyz-p;
+    float d2=dot(delta,delta);
+    if(d2>=sq(source.w) || d2<.0001) return vec3(0.);
+    float d=sqrt(d2);
+    vec3 dir=delta/d;
+    float cosine=max(0.,dot(n,dir));
+    if(cosine<=0. || (d>inset+.02 && blocked(p,dir,d-inset))) return vec3(0.);
+    return color.rgb*color.w*cosine*sq(1.-d2/sq(source.w))/(1.+.58*d2);
+}
+
+vec3 illumination(vec3 p, vec3 n, float day, out float coverage) {
+    coverage=0.;
+    vec3 sum=vec3(0.);
+    if(uFrame.moonAndHeld.w>0.) {
+        vec4 held=vec4(0.,-.94,0.,uFrame.handColorRadius.w);
+        coverage=1.-smoothstep(.48,1.,length(held.xyz-p)/held.w);
+        sum=localLight(p,n,held,vec4(uFrame.handColorRadius.rgb,uFrame.moonAndHeld.w),.12);
+    }
+    ivec3 cell=ivec3(floor(p/8.))+4;
+    if(all(greaterThanEqual(cell,ivec3(0))) && all(lessThan(cell,ivec3(8)))) {
+        int start=(cell.x+8*cell.y+64*cell.z)*8;
+        for(int i=start;i<start+8;i+=2) {
+            vec4 source=uInstanceAttrs.lamps[i];
+            if(source.w>0.) {
+                coverage=max(coverage,1.-smoothstep(.48,1.,length(source.xyz-p)/source.w));
+                sum+=localLight(p,n,source,uInstanceAttrs.lamps[i+1],.84);
+            }
+        }
+    }
+    return sum*mix(1.22,.24,day);
+}
+
+vec3 illumination(vec3 p, vec3 n, float day) {
+    float unused;
+    return illumination(p,n,day,unused);
+}
+
+vec3 shadeRadianceHit(HitMaterial h, vec3 hitPos, vec3 dir, float day, bool castShadow) {
+    vec3 hitN = dot(dir, h.normal) > 0.0 ? -h.normal : h.normal;
+    vec3 hitOrigin = hitPos + hitN * 0.025;
+    float direct = max(dot(hitN, uFrame.sunDirAndRain.xyz), 0.0) * day;
+    if (castShadow && direct > 0.01 && blocked(hitOrigin, uFrame.sunDirAndRain.xyz, 96.0)) {
+        direct = 0.0;
+    }
+    vec3 light = illumination(hitOrigin, hitN, day);
+    return h.albedo * (mix(0.036, 0.34, day) + direct + light + 2.5 * h.emission);
+}
+
+vec3 radianceEx(vec3 start, vec3 dir, float day, float rough, float tMin, bool castShadow) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, uTLAS, 0u, 0xff, start, tMin, dir, 112.0);
+    if (!traceAlphaAwareRay(q, true))
+        return uFrame.cameraAndPhase.w >= 0.0 ? renderSky(dir, true) : vec3(0.04, 0.02, 0.045);
+    HitMaterial h = committed(q, rough * 3.0);
+    vec3 hitPos = start + dir * rayQueryGetIntersectionTEXT(q, true);
+    return shadeRadianceHit(h, hitPos, dir, day, castShadow);
+}
+
+vec3 radiance(vec3 start, vec3 dir, float day, float rough) {
+    return radianceEx(start, dir, day, rough, 0.002, false);
+}
+
+// Refract through a parallel slab without skipping solid/cutout terrain inside the slab.
+vec3 transmit(HitMaterial h, vec3 p, vec3 v, vec3 n, float day) {
+    float ior = h.id == 51 ? 1.31 : 1.52;
+    vec3 bent = refract(v, n, 1.0 / ior);
+    if (dot(bent, bent) < 1e-6) {
+        bent = v;
+    }
+    float cosIn = max(0.35, -dot(bent, n));
+    float maxSlab = (h.id == 52 ? 0.125 : 1.0) / cosIn;
+    vec3 tint = h.id == 51 ? vec3(0.59, 0.81, 0.98) : mix(vec3(1.0), sqrt(h.albedo), min(1.0, h.alpha * 2.0));
+
+    // Step 1a: find the exit face (or nearest obstacle) inside the slab.
+    rayQueryEXT qExit;
+    rayQueryInitializeEXT(qExit, uTLAS, 0u, 0xff, p - n * 0.002, 0.002, bent, maxSlab);
+    float travel = maxSlab;
+    if (traceAlphaAwareRay(qExit, false)) {
+        travel = min(maxSlab, rayQueryGetIntersectionTEXT(qExit, true) + 0.002);
+    }
+
+    // Step 1b: check for any solid/cutout face along the refracted segment before exiting.
+    vec3 solidStart = p + n * 0.002;
+    float solidMax = travel + 0.002 / cosIn + 0.006;
+    rayQueryEXT qSolid;
+    rayQueryInitializeEXT(qSolid, uTLAS, 0u, 0xff, solidStart, 0.0005, bent, solidMax);
+    if (traceAlphaAwareRay(qSolid, true)) {
+        float hitT = rayQueryGetIntersectionTEXT(qSolid, true);
+        HitMaterial hit = committed(qSolid, 0.02);
+        vec3 color = shadeRadianceHit(hit, solidStart + bent * hitT, bent, day, true);
+        return color * pow(max(tint, vec3(0.08)), vec3(min(hitT, maxSlab)));
+    }
+
+    // Step 2: emergent ray from the verified clear exit point.
+    vec3 exitStart = p + bent * max(0.0, travel - 0.005);
+    vec3 through = radianceEx(exitStart, v, day, 0.02, 0.002, true);
+    return through * pow(max(tint, vec3(0.08)), vec3(travel));
+}
+
+vec3 volume(vec3 v, float dist, vec3 light, vec3 scatter, float seed) {
+    if(dist<3.) return vec3(0.);
+    float dt=min(dist,128.)*.25;
+    float rain=uFrame.sunDirAndRain.w;
+    float phase=.24+1.65*pow(max(0.,dot(v,light)),8.);
+    float sum=0., trans=1.;
+    for(int i=0;i<4;i++) {
+        vec3 p=v*((float(i)+seed)*dt);
+        vec3 world=p+uFrame.cameraAndPhase.xyz;
+        float low=exp(-max(0.,world.y-64.)*.014);
+        float density=(.0012+.0026*rain)*(.32+.68*low)*(.55+skyNoise(world*.04+uFrame.cameraDeltaAndTime.w*.012));
+        float next=trans*exp(-density*dt);
+        if(!blocked(p,light,112.)) sum+=trans-next;
+        trans=next;
+    }
+    return scatter*phase*sum;
+}
+
+bool isWater(HitMaterial m) {
+    return m.matType==MAT_FLUID && m.id==10;
+}
+
+// Trace the bed along the bent ray. Main color already contains vanilla water,
+// and raster depth may refer to either the surface or the unrefracted bottom.
+vec3 waterTransmission(vec3 start, vec3 dir, float day, float time) {
+    const float maxDepth=32.;
+    vec3 deep=vec3(.009,.066,.092)*mix(.065,1.,day);
+    rayQueryEXT bed;
+    rayQueryInitializeEXT(bed,uTLAS,0u,0xff,start,.0005,dir,maxDepth);
+    if(!traceAlphaAwareRay(bed,true)) return deep;
+    float thickness=rayQueryGetIntersectionTEXT(bed,true);
+    HitMaterial hit=committed(bed,0.);
+    vec3 p=start+dir*thickness;
+    vec3 n=dot(dir,hit.normal)>0. ? -hit.normal : hit.normal;
+    vec3 origin=p+n*.02;
+    vec3 sun=uFrame.sunDirAndRain.xyz;
+    float direct=max(0.,dot(n,sun))*day;
+    if(direct>.01 && blocked(origin,sun,96.)) direct=0.;
+    float caustic=waterCaustics(p.xz+uFrame.cameraAndPhase.xz,time);
+    vec3 energy=vec3(mix(.026,.29,day)+direct*(.60+.32*caustic)+hit.emission*2.);
+    energy+=illumination(origin,n,day);
+    vec3 trans=exp(-vec3(.32,.123,.088)*thickness);
+    vec3 bedColor=hit.albedo*energy*vec3(.64,.91,.98);
+    return mix(deep,bedColor,trans);
+}
+
+vec3 waterLight(vec3 v, float t, vec3 axis, float day) {
+    vec3 pos=v*t;
+    vec3 geometric=dot(axis,v)>0. ? -axis : axis;
+    vec3 normal=geometric;
+    float time=uFrame.cameraDeltaAndTime.w;
+    if(abs(axis.y)>.5) {
+        vec2 xz=pos.xz+uFrame.cameraAndPhase.xz;
+        float footprint=t*1.5/(uFrame.viewportAndFar.y*max(.025,abs(v.y)));
+        vec2 slope=waveGrad(xz,time,footprint);
+        float rain=uFrame.sunDirAndRain.w;
+        if(rain>.01 && t<38.) slope+=rainRippleGrad(xz,time)*rain*rain*(1.-smoothstep(22.,38.,t));
+        normal=normalize(vec3(-slope.x,1.,-slope.y))*geometric.y;
+    }
+    vec3 r=reflect(v,normal);
+    r=normalize(r+geometric*max(0.,.002-dot(r,geometric)));
+    vec3 reflected=radiance(pos+geometric*.025,r,day,.04);
+    vec3 bent=refract(v,normal,1./1.333);
+    vec3 water=waterTransmission(pos+geometric*.002,bent,day,time);
+    water+=illumination(pos+geometric*.03,normal,day)*.10;
+    float f=.035+.965*pow(1.-clamp(dot(-v,normal),0.,1.),5.);
+    return mix(water,reflected,min(1.,f+.085));
 }
 
 void main() {
@@ -148,31 +357,60 @@ void main() {
     }
 
     vec2 uv = (vec2(px) + 0.5) / vec2(size);
-    float depth = textureLod(uDepth, uv, 0.0).r;
+    ivec2 sourceSize = textureSize(uDepth, 0);
+    ivec2 source = min(ivec2(uv * sourceSize), sourceSize - 1);
+    vec2 sampleUv = (vec2(source) + .5) / vec2(sourceSize);
+    float depth = texelFetch(uDepth, source, 0).r;
 
     // RenderPearl uses Reversed-Z: sky/cleared far depth is 0.0.
-    if (depth <= 0.00005) {
-        imageStore(outRTLighting, px, vec4(1.0, 1.0, 1.0, 1.0));
+    bool overworld=uFrame.cameraAndPhase.w>=0.;
+    if (depth <= 0.000001) {
+        // Clear glass can be cut out of the raster depth entirely, including against sky.
+        vec3 ray=normalize(reconstructPosRel(sampleUv,0.));
+        if(overworld) {
+            rayQueryEXT q;
+            rayQueryInitializeEXT(q,uTLAS,0u,0xff,vec3(0.),.035,ray,72.);
+            if(traceAlphaAwareRay(q,false)) {
+                HitMaterial m=committed(q,0.);
+                if(isWater(m)) {
+                    float t=rayQueryGetIntersectionTEXT(q,true);
+                    float day=smoothstep(-.08,.2,uFrame.sunDirAndRain.y)*(1.-.65*uFrame.sunDirAndRain.w);
+                    imageStore(outRTLighting,px,vec4(waterLight(ray,t,m.normal,day),t));
+                    return;
+                }
+                if(m.id>=50 && m.id<=52) {
+                    float t=rayQueryGetIntersectionTEXT(q,true);
+                    vec3 n=dot(ray,m.normal)>0. ? -m.normal : m.normal;
+                    float day=smoothstep(-.08,.2,uFrame.sunDirAndRain.y);
+                    float f=.055+.945*pow(1.-clamp(dot(n,-ray),0.,1.),5.);
+                    vec3 c=mix(transmit(m,ray*t,ray,n,day),renderSky(reflect(ray,n),true),f);
+                    imageStore(outRTLighting,px,vec4(c,t));
+                    return;
+                }
+            }
+        }
+        vec3 dir=ray;
+        imageStore(outRTLighting, px, overworld ? vec4(renderSky(dir,false),-1.) : vec4(0.));
         return;
     }
 
-    vec3 posRel = reconstructPosRel(uv, depth);
+    vec3 posRel = reconstructPosRel(sampleUv, depth);
     float dist = length(posRel);
     vec3 viewDir = posRel / max(dist, 1e-4);
 
     // Reconstruct geometric normal from neighbor depth derivatives (UV-space for internal resolution).
-    vec2 invSize = 1.0 / vec2(size);
-    float dR = textureLod(uDepth, clamp(uv + vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).r;
-    float dL = textureLod(uDepth, clamp(uv - vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).r;
-    float dU = textureLod(uDepth, clamp(uv + vec2(0.0, invSize.y), vec2(0.0), vec2(1.0)), 0.0).r;
-    float dD = textureLod(uDepth, clamp(uv - vec2(0.0, invSize.y), vec2(0.0), vec2(1.0)), 0.0).r;
+    vec2 invSize = 1.0 / vec2(sourceSize);
+    float dR = textureLod(uDepth, clamp(sampleUv + vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).r;
+    float dL = textureLod(uDepth, clamp(sampleUv - vec2(invSize.x, 0.0), vec2(0.0), vec2(1.0)), 0.0).r;
+    float dU = textureLod(uDepth, clamp(sampleUv + vec2(0.0, invSize.y), vec2(0.0), vec2(1.0)), 0.0).r;
+    float dD = textureLod(uDepth, clamp(sampleUv - vec2(0.0, invSize.y), vec2(0.0), vec2(1.0)), 0.0).r;
 
     vec3 dx = (abs(dR - depth) < abs(depth - dL))
-        ? (reconstructPosRel(uv + vec2(invSize.x, 0.0), dR) - posRel)
-        : (posRel - reconstructPosRel(uv - vec2(invSize.x, 0.0), dL));
+        ? (reconstructPosRel(sampleUv + vec2(invSize.x, 0.0), dR) - posRel)
+        : (posRel - reconstructPosRel(sampleUv - vec2(invSize.x, 0.0), dL));
     vec3 dy = (abs(dU - depth) < abs(depth - dD))
-        ? (reconstructPosRel(uv + vec2(0.0, invSize.y), dU) - posRel)
-        : (posRel - reconstructPosRel(uv - vec2(0.0, invSize.y), dD));
+        ? (reconstructPosRel(sampleUv + vec2(0.0, invSize.y), dU) - posRel)
+        : (posRel - reconstructPosRel(sampleUv - vec2(0.0, invSize.y), dD));
 
     vec3 N = cross(dx, dy);
     float nLen = length(N);
@@ -185,18 +423,85 @@ void main() {
     float n0 = interleavedGradientNoise(vec2(px) + frameSeed * 17.0);
     float n1 = interleavedGradientNoise(vec2(px) * 1.37 + vec2(11.3, 29.7) + frameSeed * 31.0);
 
-    vec3 origin = posRel + N * max(0.04, dist * 0.0014);
+    rayQueryEXT primary;
+    rayQueryInitializeEXT(primary,uTLAS,0u,0xff,vec3(0.),.035,viewDir,min(dist+.08,192.));
+    bool found=traceAlphaAwareRay(primary,false);
+    HitMaterial face;
+    float surfaceT=dist;
+    if(found) {
+        surfaceT=rayQueryGetIntersectionTEXT(primary,true);
+        face=committed(primary,0.);
+    }
+    bool matched=found && abs(surfaceT-dist)<.08;
+    bool glass=found && face.id>=50 && face.id<=52;
+    bool fluid=found && isWater(face);
+    if(matched || glass || fluid) {
+        if(glass || fluid || face.matType==MAT_SOLID)
+            N=dot(face.normal,viewDir)>0. ? -face.normal : face.normal;
+    }
+    vec3 origin = posRel + N * .024;
+    int id=matched || glass ? face.id : 0;
+    float gloss=id==30 ? .94 : id==31 || id==34 ? .86 : id==32 ? .64 : id==33 ? .9 : id==35 ? .4 : .12;
+    float metal=id==30 ? 1. : 0.;
+    float f0=id==31 ? .14 : .045;
+    float aoMap=1., glow=0.;
+    if(matched && face.matType==MAT_SOLID && face.tile>0 && dist<36. && !glass) {
+        Tiles tiles=Tiles(uInstanceAttrs.tileAddress);
+        ivec2 texel=ivec2(face.localUv*64.);
+        int idx=(face.tile-1)*8192+texel.y*64+texel.x;
+        vec4 nm=unpackUnorm4x8(tiles.pixels[idx]);
+        vec4 spec=unpackUnorm4x8(tiles.pixels[idx+4096]);
+        float detail=1.-smoothstep(3.,14.,dist);
+        vec3 tangent=abs(N.y)>.9 ? vec3(1,0,0) : normalize(cross(vec3(0,1,0),N));
+        vec3 bitangent=cross(tangent,N);
+        // Offset the relief sample within this tile, fading at grazing angles and at distance.
+        if(detail>.0 && nm.a<.999) {
+            vec2 slope=vec2(dot(viewDir,tangent),dot(viewDir,bitangent))/max(.38,-dot(viewDir,N));
+            vec2 offset=slope*(1.-nm.a)*.035*detail;
+            texel=ivec2(clamp(face.localUv+offset,0.,.99999)*64.);
+            idx=(face.tile-1)*8192+texel.y*64+texel.x;
+            nm=unpackUnorm4x8(tiles.pixels[idx]);
+            spec=unpackUnorm4x8(tiles.pixels[idx+4096]);
+        }
+        N=normalize(N+(tangent*(nm.r*2.-1.)+bitangent*(nm.g*2.-1.))*detail*.48);
+        aoMap=mix(1.,nm.b,detail);
+        float mapWeight=1.-smoothstep(14.,36.,dist);
+        gloss=mix(gloss,spec.r,mapWeight);
+        metal=mix(metal,step(229.5/255.,spec.g),mapWeight);
+        f0=mix(f0,metal>.5 ? .85 : clamp(spec.g,.02,.35),mapWeight);
+        glow=spec.a<.999 ? spec.a*mapWeight : 0.;
+    }
     vec3 sunDir = normalize(uFrame.sunDirAndRain.xyz);
     float sunDay = smoothstep(-0.08, 0.2, sunDir.y) * (1.0 - uFrame.sunDirAndRain.w * 0.65);
 
+    if(!overworld) sunDay=0.;
     vec3 skyBounce = mix(vec3(0.08, 0.12, 0.24), vec3(0.72, 0.86, 1.10), sunDay);
     vec3 sunColor = mix(vec3(1.0, 0.52, 0.25), vec3(1.05, 0.98, 0.90), smoothstep(0.05, 0.45, sunDir.y));
 
-    // 1. Hardware ray-queried dappled sun shadow (alpha-tests cutout leaves, skips water/glass).
+    // Follow the actual celestial bodies, including the moon after sunset.
+    vec3 base = toLinear(textureLod(uColor, uv, 0.0).rgb);
+    float moon = smoothstep(0.0, 0.22, uFrame.moonAndHeld.y) * (1.0 - uFrame.sunDirAndRain.w);
+    bool lunar = moon > sunDay;
+    vec3 lightDir = lunar ? uFrame.moonAndHeld.xyz : sunDir;
+    float strength = max(sunDay, moon);
+    if(!overworld) { sunDay=0.; strength=0.; }
+    vec3 lit;
+    if(overworld && fluid) {
+        lit=waterLight(viewDir,surfaceT,face.normal,sunDay);
+        dist=surfaceT;
+        posRel=viewDir*dist;
+    } else if(glass) {
+        dist=surfaceT;
+        posRel=viewDir*dist;
+        float fresnel=.055+.945*pow(1.-clamp(dot(N,-viewDir),0.,1.),5.);
+        vec3 reflected=radiance(posRel+N*.02,reflect(viewDir,N),sunDay,.04);
+        vec3 transmitted=transmit(face,posRel,viewDir,N,sunDay);
+        lit=mix(mix(transmitted,base,.16+.26*face.alpha),reflected,fresnel);
+    } else {
     float shadow = 1.0;
-    float ndl = max(dot(N, sunDir), 0.0);
-    if (sunDay > 0.02 && ndl > 0.0) {
-        vec3 shadowDir = buildOrthonormalDirection(sunDir, n0 * 0.0022, n1);
+    float ndl = max(dot(N, lightDir), 0.0);
+    if (strength > 0.02 && ndl > 0.0) {
+        vec3 shadowDir = buildOrthonormalDirection(lightDir, n0 * 0.00012, n1);
         rayQueryEXT rq;
         rayQueryInitializeEXT(
             rq,
@@ -211,7 +516,7 @@ void main() {
         if (traceAlphaAwareRay(rq, true)) {
             shadow = 0.0;
         }
-    } else if (sunDay > 0.02) {
+    } else if (strength > 0.02) {
         shadow = 0.0;
     }
 
@@ -248,47 +553,64 @@ void main() {
         }
     }
 
-    // 3. Hardware ray-queried colored grazing reflection.
-    float fresnel = pow(1.0 - max(dot(N, -viewDir), 0.0), 4.0) * 0.24;
-    vec3 reflColor = vec3(0.0);
-    if (fresnel > 0.025 && dist < 96.0) {
-        vec3 reflDir = reflect(viewDir, N);
-        rayQueryEXT rqRefl;
-        rayQueryInitializeEXT(
-            rqRefl,
-            uTLAS,
-            0u,
-            0xFF,
-            origin,
-            0.03,
-            reflDir,
-            64.0
-        );
-        if (traceAlphaAwareRay(rqRefl, false)) {
-            int instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rqRefl, true);
-            int primId = rayQueryGetIntersectionPrimitiveIndexEXT(rqRefl, true);
-            vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rqRefl, true);
-            HitMaterial hit = sampleHitMaterial(instIdx, primId, bary, 0.0);
-            float hitSun = max(dot(hit.normal, sunDir), 0.0) * sunDay;
-            vec3 hitShade = hit.albedo * (sunColor * (0.35 + 0.65 * hitSun) + skyBounce * 0.25 + vec3(hit.emission * 2.0));
-            reflColor = hitShade * fresnel * 0.45;
-        } else {
-            reflColor = skyBounce * fresnel * 0.35;
-        }
+    // Vanilla color already includes lightmap shading. Preserve warm block lighting.
+    float warm = smoothstep(0.04, 0.35, base.r - base.b);
+    vec3 ambient = mix(vec3(0.76), vec3(0.23, 0.30, 0.43), strength) + indirect * 0.22;
+    float fullness=clamp(abs(uFrame.cameraAndPhase.w-4.)*.25,0.,1.);
+    vec3 key = lunar ? vec3(.88,1.05,1.25)*mix(.35,1.,fullness) : sunColor * vec3(1.07,1.,.88) * 1.68;
+    float visibility = shadow * sqrt(ndl) * strength;
+    if (overworld && visibility>.01) visibility*=cloudShadow(posRel+uFrame.cameraAndPhase.xyz,lightDir);
+    lit = base * mix(ambient + key * visibility, vec3(1.0), warm * (1.0 - sunDay));
+    if (lunar) lit += sqrt(base) * vec3(.012,.02,.027) * visibility*fullness;
+    vec3 albedo=matched ? face.albedo : sqrt(base);
+    float coverage;
+    vec3 light=illumination(origin,N,sunDay,coverage);
+    // Avoid adding the vanilla block light twice near placed lamps.
+    if(matched && overworld && face.emission==0.) {
+        vec3 nightBase=albedo*(vec3(.016,.020,.034)+vec3(.025,.032,.050)*visibility*fullness);
+        // Cap moonlight even outside the lamp radius so adding a light cannot
+        // create a dark halo. Preserve dark cave pixels when no lamp is nearby.
+        vec3 night=mix(min(lit,nightBase),nightBase,coverage);
+        lit=mix(night,lit,smoothstep(.0,.4,sunDay));
     }
-
-    // Combine RT dappled shadow, colored single-bounce GI, and colored reflection into lighting multiplier.
-    vec3 rtFactor = mix(vec3(0.76) + indirect * 0.28, vec3(1.10) + indirect * 0.16, shadow * ndl * sunDay);
-    rtFactor += reflColor;
-    vec4 current = vec4(clamp(rtFactor, vec3(0.42), vec3(1.65)), shadow);
+    lit=(lit+albedo*light)*aoMap;
+    if(matched) lit+=albedo*(glow+face.emission*1.2);
+    if(id>=151 && id<=160) {
+        float chroma=max(albedo.r,max(albedo.g,albedo.b))-min(albedo.r,min(albedo.g,albedo.b));
+        lit+=albedo*smoothstep(.08,.36,chroma)*.48;
+    }
+    float wet=uFrame.sunDirAndRain.w*smoothstep(.72,1.,N.y)*shadow;
+    if(wet>.0) {
+        float puddle=smoothstep(.32,.67,skyNoise((posRel+uFrame.cameraAndPhase.xyz)*.7))*wet;
+        gloss=mix(gloss,.96,puddle);
+        lit*=1.-.26*wet;
+    }
+    if(gloss>.28 && dist<96.) {
+        float rough=sq(1.-gloss);
+        vec3 r=reflect(viewDir,N);
+        vec3 refl=buildOrthonormalDirection(r,n0*rough*rough,n1);
+        vec3 F=mix(vec3(f0),clamp(sqrt(albedo),.12,1.),metal);
+        F=mix(F,vec3(1.),pow(1.-clamp(dot(N,-viewDir),0.,1.),5.));
+        vec3 reflected=radiance(origin,refl,sunDay,rough);
+        float spec=pow(max(dot(r,lightDir),0.),mix(12.,450.,gloss))*shadow*sunDay;
+        lit=mix(lit,reflected+sunColor*spec*2.,F*gloss*gloss);
+    }
+    }
+    if(overworld && strength>.03)
+        lit+=volume(viewDir,dist,lightDir,lunar ? vec3(.018,.03,.052)*strength : sunColor*sunDay,n1);
+    vec4 current = vec4(lit, dist);
 
     // Temporal accumulation denoiser using Stage 2 RG16F motion vectors.
     vec2 mv = texelFetch(uMotionVectors, px, 0).rg;
-    vec2 prevUv = uv + mv;
+    vec2 prevUv = uv + mv + 0.5 * (uFrame.jitterData.zw - uFrame.jitterData.xy);
     if (prevUv.x >= 0.0 && prevUv.x <= 1.0 && prevUv.y >= 0.0 && prevUv.y <= 1.0 && uFrame.viewportAndFar.w > 1.0) {
         vec4 history = texture(uHistoryRT, prevUv);
         if (!any(isnan(history)) && !any(isinf(history))) {
-            current = mix(history, current, 0.16);
+            float expectedDist = length(posRel + uFrame.cameraDeltaAndTime.xyz);
+            if (abs(history.a - expectedDist) < max(0.12, 0.025 * expectedDist)) {
+                vec3 limit = 0.005 + current.rgb * 0.30;
+                current.rgb = mix(clamp(history.rgb, current.rgb - limit, current.rgb + limit), current.rgb, 0.32);
+            }
         }
     }
 

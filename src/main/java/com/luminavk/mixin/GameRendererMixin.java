@@ -34,6 +34,7 @@ public abstract class GameRendererMixin {
 		index = 0
 	)
 	private Matrix4f luminavk$applyCameraJitter(Matrix4f projectionMatrix) {
+		if (!LuminaPostPipeline.isEnabled()) return projectionMatrix;
 		CameraRenderState camState = (this.gameRenderState != null && this.gameRenderState.levelRenderState != null)
 			? this.gameRenderState.levelRenderState.cameraRenderState
 			: null;
@@ -47,15 +48,9 @@ public abstract class GameRendererMixin {
 		return FrameMotionState.recordAndJitterProjection(projectionMatrix, camState, renderSize[0], renderSize[1]);
 	}
 
-	@Inject(
-		method = "render",
-		at = @At(
-			value = "INVOKE",
-			target = "Lnet/minecraft/client/renderer/GameRenderer;applyPostEffects()V",
-			shift = At.Shift.AFTER
-		)
-	)
-	private void luminavk$runPostPipelineBeforeUi(CallbackInfo ci) {
+	// render3dHud clears the main depth attachment before drawing the hand.
+	@Inject(method = "render3dHud", at = @At("HEAD"))
+	private void luminavk$runWorldLighting(CallbackInfo ci) {
 		LuminaPostPipeline.execute(this.mainRenderTarget, this.gameRenderState.levelRenderState);
 	}
 

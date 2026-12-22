@@ -3,6 +3,9 @@ package com.luminavk.rt;
 import com.luminavk.LuminaVkClient;
 import com.luminavk.rt.ChunkGeometryCollector.ChunkMeshSnapshot;
 import com.luminavk.vulkan.LuminaVkContext;
+import com.mojang.blaze3d.systems.RenderSystem;
+import net.minecraft.core.SectionPos;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.util.vma.Vma;
 import org.lwjgl.vulkan.KHRAccelerationStructure;
@@ -32,7 +35,6 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class BlasManager {
 	private static final int MAX_BUILDS_PER_FRAME = 24;
-	private static final int DEFERRED_DESTROY_DELAY_FRAMES = 4;
 
 	private static final int INPUT_BUFFER_USAGE =
 		VK10.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
@@ -49,11 +51,17 @@ public final class BlasManager {
 
 	private static final ConcurrentHashMap<Long, ChunkMeshSnapshot> pendingUpdates = new ConcurrentHashMap<>();
 	private static final Map<Long, SectionBlas> activeBlases = new HashMap<>();
-	private static final Deque<RetiredBlas> retiredQueue = new ArrayDeque<>();
+	private static final ConcurrentLinkedQueue<Long> unloaded = new ConcurrentLinkedQueue<>();
+	private static final Deque<Runnable> retired = new ArrayDeque<>();
+	private static final Deque<Deque<Runnable>> inFlight = new ArrayDeque<>();
 
 	private static RtAllocator.GpuBuffer scratchBuffer;
-	private static long frameCounter;
 	private static int totalTriangles;
+	private static long revision;
+
+	static long revision() {
+		return revision;
+	}
 
 	public static final class SectionBlas {
 		public final long sectionPosLong;
@@ -64,8 +72,7 @@ public final class BlasManager {
 		public final long blasHandle;
 		public final long deviceAddress;
 		final RtAllocator.GpuBuffer blasBuffer;
-		final RtAllocator.GpuBuffer vertexBuffer;
-		final RtAllocator.GpuBuffer indexBuffer;
+		final ChunkGeometryCollector.Lamp[] lamps;
 		final RtAllocator.GpuBuffer quadAttrBuffer;
 
 		SectionBlas(
@@ -73,10 +80,9 @@ public final class BlasManager {
 			long blasHandle,
 			long deviceAddress,
 			RtAllocator.GpuBuffer blasBuffer,
-			RtAllocator.GpuBuffer vertexBuffer,
-			RtAllocator.GpuBuffer indexBuffer,
 			RtAllocator.GpuBuffer quadAttrBuffer
 		) {
+			this.lamps = snapshot.lamps();
 			this.sectionPosLong = snapshot.sectionPosLong();
 			this.minBlockX = snapshot.minBlockX();
 			this.minBlockY = snapshot.minBlockY();
@@ -85,13 +91,36 @@ public final class BlasManager {
 			this.blasHandle = blasHandle;
 			this.deviceAddress = deviceAddress;
 			this.blasBuffer = blasBuffer;
-			this.vertexBuffer = vertexBuffer;
-			this.indexBuffer = indexBuffer;
 			this.quadAttrBuffer = quadAttrBuffer;
 		}
 	}
 
-	private record RetiredBlas(SectionBlas blas, long retireFrame) {
+	static void unload(int x, int z, int minY, int maxY) {
+		for (int y = minY; y <= maxY; y++) {
+			long key = SectionPos.asLong(x, y, z);
+			pendingUpdates.remove(key);
+			unloaded.add(key);
+		}
+	}
+
+	private static void retireSection(long key) {
+		SectionBlas old = activeBlases.remove(key);
+		if (old != null) {
+			totalTriangles -= old.triangleCount;
+			revision++;
+			retired.add(() -> destroySectionBlas(RtAllocator.getDevice(), old));
+		}
+	}
+
+	// Batch releases behind the encoder fence, including builds recorded but not yet submitted.
+	public static void flushRetired() {
+		if (retired.isEmpty()) return;
+		Deque<Runnable> batch = new ArrayDeque<>(retired);
+		retired.clear();
+		inFlight.add(batch);
+		RenderSystem.queueFencedTask(() -> {
+			if (inFlight.remove(batch)) batch.forEach(Runnable::run);
+		});
 	}
 
 	private BlasManager() {
@@ -110,8 +139,7 @@ public final class BlasManager {
 	 * @return number of BLAS builds recorded in this frame
 	 */
 	public static int processPendingBuilds(VkCommandBuffer cmd, MemoryStack stack) {
-		frameCounter++;
-		reclaimRetired();
+		for (Long key; (key = unloaded.poll()) != null;) retireSection(key);
 
 		if (pendingUpdates.isEmpty() || !LuminaVkContext.isRayTracingEnabled() || !RtAllocator.ensureInitialized()) {
 			return 0;
@@ -129,11 +157,7 @@ public final class BlasManager {
 				continue;
 			}
 
-			SectionBlas oldBlas = activeBlases.remove(key);
-			if (oldBlas != null) {
-				totalTriangles -= oldBlas.triangleCount;
-				retiredQueue.addLast(new RetiredBlas(oldBlas, frameCounter));
-			}
+			retireSection(key);
 
 			if (snapshot.isEmpty()) {
 				continue;
@@ -141,10 +165,8 @@ public final class BlasManager {
 
 			SectionBlas created = buildSectionBlas(device, cmd, stack, snapshot);
 			if (created != null) {
-				if (builtCount > 0) {
-					// Wait for previous BLAS build writing into the shared scratch buffer to finish.
-				}
 				activeBlases.put(key, created);
+				revision++;
 				totalTriangles += created.triangleCount;
 				builtCount++;
 				// Barrier between consecutive builds reusing the shared scratch buffer.
@@ -278,7 +300,9 @@ public final class BlasManager {
 					.accelerationStructure(blasHandle);
 			long blasAddr = KHRAccelerationStructure.vkGetAccelerationStructureDeviceAddressKHR(device, addrInfo);
 
-			return new SectionBlas(snapshot, blasHandle, blasAddr, asBuf, vtxBuf, idxBuf, attrBuf);
+			retireBuffer(vtxBuf);
+			retireBuffer(idxBuf);
+			return new SectionBlas(snapshot, blasHandle, blasAddr, asBuf, attrBuf);
 		} catch (Throwable t) {
 			LuminaVkClient.LOGGER.error("[LuminaVK][RT] Failed to build BLAS for section {}", snapshot.sectionPosLong(), t);
 			if (blasHandle != VK10.VK_NULL_HANDLE) {
@@ -297,27 +321,13 @@ public final class BlasManager {
 			return;
 		}
 		long newSize = Math.max(4L * 1024L * 1024L, requiredSize * 2L);
-		if (scratchBuffer != null) {
-			// Safe because callers invoke waitIdle on teardown; during resize we retire after queue idle.
-			VK12.vkDeviceWaitIdle(RtAllocator.getDevice());
-			RtAllocator.destroyBuffer(scratchBuffer);
-		}
-		scratchBuffer = RtAllocator.createBuffer(newSize, SCRATCH_USAGE, Vma.VMA_MEMORY_USAGE_GPU_ONLY, false, "LuminaVK BLAS Scratch");
+		var next = RtAllocator.createBuffer(newSize, SCRATCH_USAGE, Vma.VMA_MEMORY_USAGE_GPU_ONLY, false, "LuminaVK BLAS Scratch");
+		if (scratchBuffer != null) retireBuffer(scratchBuffer);
+		scratchBuffer = next;
 	}
 
-	private static void reclaimRetired() {
-		VkDevice device = RtAllocator.getDevice();
-		if (device == null) {
-			return;
-		}
-		while (!retiredQueue.isEmpty()) {
-			RetiredBlas head = retiredQueue.peekFirst();
-			if (frameCounter - head.retireFrame() < DEFERRED_DESTROY_DELAY_FRAMES) {
-				break;
-			}
-			retiredQueue.removeFirst();
-			destroySectionBlas(device, head.blas());
-		}
+	private static void retireBuffer(RtAllocator.GpuBuffer buffer) {
+		retired.add(() -> RtAllocator.destroyBuffer(buffer));
 	}
 
 	private static void destroySectionBlas(VkDevice device, SectionBlas blas) {
@@ -325,8 +335,6 @@ public final class BlasManager {
 			KHRAccelerationStructure.vkDestroyAccelerationStructureKHR(device, blas.blasHandle, null);
 		}
 		RtAllocator.destroyBuffer(blas.blasBuffer);
-		RtAllocator.destroyBuffer(blas.vertexBuffer);
-		RtAllocator.destroyBuffer(blas.indexBuffer);
 		RtAllocator.destroyBuffer(blas.quadAttrBuffer);
 	}
 
@@ -347,9 +355,11 @@ public final class BlasManager {
 	}
 
 	public static void clearAll() {
+		revision++;
 		pendingUpdates.clear();
+		unloaded.clear();
 		for (SectionBlas blas : activeBlases.values()) {
-			retiredQueue.addLast(new RetiredBlas(blas, frameCounter));
+			retired.add(() -> destroySectionBlas(RtAllocator.getDevice(), blas));
 		}
 		activeBlases.clear();
 		totalTriangles = 0;
@@ -357,15 +367,17 @@ public final class BlasManager {
 
 	public static void destroy() {
 		pendingUpdates.clear();
+		unloaded.clear();
 		VkDevice device = RtAllocator.getDevice();
 		if (device != null) {
 			VK12.vkDeviceWaitIdle(device);
 			for (SectionBlas blas : activeBlases.values()) {
 				destroySectionBlas(device, blas);
 			}
-			while (!retiredQueue.isEmpty()) {
-				destroySectionBlas(device, retiredQueue.removeFirst().blas());
-			}
+			retired.forEach(Runnable::run);
+			retired.clear();
+			for (var batch : inFlight) batch.forEach(Runnable::run);
+			inFlight.clear();
 		}
 		activeBlases.clear();
 		totalTriangles = 0;

@@ -76,10 +76,10 @@ public final class LuminaPostPipeline {
 	private static final int FRAMES_IN_FLIGHT = 3;
 	private static final int WORKGROUP_SIZE = 8;
 
-	private static boolean enabled = true;
-	private static boolean rayTracingPassEnabled = true;
+	private static volatile boolean enabled = true;
+	private static volatile boolean rayTracingPassEnabled = true;
 	private static boolean initialized;
-	private static boolean failedPermanently;
+	private static volatile boolean failedPermanently;
 
 	private static VkDevice device;
 	private static long vma;
@@ -132,6 +132,7 @@ public final class LuminaPostPipeline {
 	private static long renderedFrameCount;
 
 	private static ManagedImage motionVectorsImage;
+	private static ManagedImage skyLut;
 	private static final ManagedImage[] rtLightImages = new ManagedImage[2];
 	private static ManagedImage bloomBrightImage;
 	private static ManagedImage bloomTempImage;
@@ -152,19 +153,30 @@ public final class LuminaPostPipeline {
 	}
 
 	public static boolean isEnabled() {
-		return enabled;
+		return enabled && !failedPermanently;
 	}
 
-	public static void setEnabled(boolean value) {
-		enabled = value;
+	public static boolean collectGeometry() {
+		return enabled && rayTracingPassEnabled && !failedPermanently && LuminaVkContext.isRayTracingEnabled();
 	}
 
 	public static boolean isRayTracingPassEnabled() {
 		return rayTracingPassEnabled;
 	}
 
-	public static void setRayTracingPassEnabled(boolean value) {
-		rayTracingPassEnabled = value;
+	public static void configure(boolean post, boolean rt) {
+		boolean wasCollecting = collectGeometry();
+		enabled = post;
+		rayTracingPassEnabled = rt;
+		if (wasCollecting == collectGeometry()) return;
+		FrameMotionState.resetHistory();
+		if (wasCollecting) {
+			BlasManager.clearAll();
+			BlasManager.flushRetired();
+		} else {
+			var mc = net.minecraft.client.Minecraft.getInstance();
+			if (mc != null && mc.level != null) mc.levelExtractor.allChanged();
+		}
 	}
 
 	public static long getMotionVectorsImage() {
@@ -254,6 +266,8 @@ public final class LuminaPostPipeline {
 				// First frame after init/resize: transition newly created VMA images UNDEFINED -> GENERAL.
 				if (needsLayoutInit) {
 					transitionToGeneral(cmd, stack, motionVectorsImage);
+					transitionToGeneral(cmd, stack, skyLut);
+					clearNeutral(cmd, stack, skyLut);
 					transitionToGeneral(cmd, stack, rtLightImages[0]);
 					transitionToGeneral(cmd, stack, rtLightImages[1]);
 					transitionToGeneral(cmd, stack, bloomBrightImage);
@@ -285,13 +299,13 @@ public final class LuminaPostPipeline {
 				// Update descriptor sets for the current mainRenderTarget views & ping-pong RT targets.
 				updateDescriptorSets(slot, rtCurr, rtPrev, colorView.vkImageView(), depthView.vkImageView(), tlasHandle, stack);
 
-				// 1. Motion vectors (full res, RG16F)
+				// Motion vectors and the 128 x 65 active texels of the sky LUT.
 				VK12.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, mvPipeline);
 				VK12.vkCmdBindDescriptorSets(
 					cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, mvPipelineLayout, 0,
 					stack.longs(mvSets[slot]), null
 				);
-				VK12.vkCmdDispatch(cmd, divUp(width, WORKGROUP_SIZE), divUp(height, WORKGROUP_SIZE), 1);
+				VK12.vkCmdDispatch(cmd, divUp(Math.max(128, width), WORKGROUP_SIZE), divUp(Math.max(65, height), WORKGROUP_SIZE), 1);
 
 				VulkanCommandEncoder.memoryBarrier(cmd, stack);
 
@@ -307,6 +321,7 @@ public final class LuminaPostPipeline {
 					clearNeutral(cmd, stack, rtLightImages[rtCurr]);
 				}
 
+				VulkanCommandEncoder.memoryBarrier(cmd, stack);
 				// 3. Bloom extract (half res, RGBA16F)
 				VK12.vkCmdBindPipeline(cmd, VK10.VK_PIPELINE_BIND_POINT_COMPUTE, extractPipeline);
 				VK12.vkCmdBindDescriptorSets(
@@ -451,10 +466,12 @@ public final class LuminaPostPipeline {
 				VulkanCommandEncoder.memoryBarrier(cmd, stack);
 			}
 
+			BlasManager.flushRetired();
 			FrameMotionState.endFrame();
 			renderedFrameCount++;
 		} catch (Throwable t) {
 			failedPermanently = true;
+			BlasManager.clearAll();
 			LuminaVkClient.LOGGER.error("[LuminaVK] Post-processing/RT pipeline failed and has been disabled", t);
 		}
 	}
@@ -472,7 +489,9 @@ public final class LuminaPostPipeline {
 				new int[]{
 					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-					VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+					VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+					VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
 				});
 			mvPipelineLayout = createPipelineLayout(stack, mvSetLayout, 0);
 			mvPipeline = createComputePipeline(stack, mvPipelineLayout, "/assets/luminavk/shaders/motion_vectors.comp");
@@ -489,7 +508,8 @@ public final class LuminaPostPipeline {
 						KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
 						VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
 						VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-						VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+						VK10.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+						VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
 					});
 				rtPipelineLayout = createPipelineLayout(stack, rtSetLayout, 0);
 				rtPipeline = createComputePipeline(stack, rtPipelineLayout, "/assets/luminavk/shaders/ray_query.comp");
@@ -497,7 +517,8 @@ public final class LuminaPostPipeline {
 
 			// Bloom extract: 0=color, 1=outBloomBright
 			extractSetLayout = createDescriptorSetLayout(stack,
-				new int[]{VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
+				new int[]{VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER});
 			extractPipelineLayout = createPipelineLayout(stack, extractSetLayout, 0);
 			extractPipeline = createComputePipeline(stack, extractPipelineLayout, "/assets/luminavk/shaders/bloom_extract.comp");
 
@@ -515,6 +536,7 @@ public final class LuminaPostPipeline {
 					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					VK10.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 					VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 					VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
 				});
 			finalPipelineLayout = createPipelineLayout(stack, finalSetLayout, 0);
@@ -575,6 +597,7 @@ public final class LuminaPostPipeline {
 
 		motionVectorsImage = createManagedImage(VK10.VK_FORMAT_R16G16_SFLOAT, width, height, usage, "LuminaVK MotionVectors RG16F");
 		rtLightImages[0] = createManagedImage(VK10.VK_FORMAT_R16G16B16A16_SFLOAT, width, height, usage, "LuminaVK RTLighting 0");
+		skyLut = createManagedImage(VK10.VK_FORMAT_R16G16B16A16_SFLOAT, 128, 128, usage, "LuminaVK Sky View");
 		rtLightImages[1] = createManagedImage(VK10.VK_FORMAT_R16G16B16A16_SFLOAT, width, height, usage, "LuminaVK RTLighting 1");
 		bloomBrightImage = createManagedImage(VK10.VK_FORMAT_R16G16B16A16_SFLOAT, bloomWidth, bloomHeight, usage, "LuminaVK BloomBright");
 		bloomTempImage = createManagedImage(VK10.VK_FORMAT_R16G16B16A16_SFLOAT, bloomWidth, bloomHeight, usage, "LuminaVK BloomTemp");
@@ -660,7 +683,7 @@ public final class LuminaPostPipeline {
 		MemoryStack stack
 	) {
 		VkDescriptorImageInfo.Buffer colorInfo = VkDescriptorImageInfo.calloc(1, stack)
-			.sampler(nearestSampler).imageView(colorView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+			.sampler(linearSampler).imageView(colorView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
 		VkDescriptorImageInfo.Buffer depthInfo = VkDescriptorImageInfo.calloc(1, stack)
 			.sampler(nearestSampler).imageView(depthView).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
 		VkDescriptorImageInfo.Buffer mvOutInfo = VkDescriptorImageInfo.calloc(1, stack)
@@ -694,11 +717,18 @@ public final class LuminaPostPipeline {
 		boolean writeRt = (tlasHandle != VK10.VK_NULL_HANDLE
 			&& attrAddrBuf != VK10.VK_NULL_HANDLE
 			&& rtSets[slot] != VK10.VK_NULL_HANDLE);
-		int writeCount = writeRt ? 24 : 15;
+		VkDescriptorImageInfo.Buffer skyOut = VkDescriptorImageInfo.calloc(1, stack)
+			.imageView(skyLut.view).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+		VkDescriptorImageInfo.Buffer skySample = VkDescriptorImageInfo.calloc(1, stack)
+			.sampler(linearSampler).imageView(skyLut.view).imageLayout(VK10.VK_IMAGE_LAYOUT_GENERAL);
+		int writeCount = writeRt ? 29 : 19;
 		VkWriteDescriptorSet.Buffer writes = VkWriteDescriptorSet.calloc(writeCount, stack);
 		int idx = 0;
 
-		// Motion vectors set (0,1,2)
+		writeImg(writes.get(idx++), mvSets[slot], 3, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, skyOut);
+		writeImg(writes.get(idx++), mvSets[slot], 4, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, colorInfo);
+		writeImg(writes.get(idx++), finalSets[slot], 6, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, skySample);
+		writeImg(writes.get(idx++), extractSets[slot], 2, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, rtCurrSample);
 		writeImg(writes.get(idx++), mvSets[slot], 0, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, depthInfo);
 		writeBuf(writes.get(idx++), mvSets[slot], 1, uboInfo);
 		writeImg(writes.get(idx++), mvSets[slot], 2, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, mvOutInfo);
@@ -745,6 +775,7 @@ public final class LuminaPostPipeline {
 				.descriptorType(KHRAccelerationStructure.VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR);
 			writeImg(writes.get(idx++), rtSets[slot], 6, VK10.VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, rtCurrOut);
 			writeImg(writes.get(idx++), rtSets[slot], 7, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, atlasInfo);
+			writeImg(writes.get(idx++), rtSets[slot], 9, VK10.VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, skySample);
 			writes.get(idx++)
 				.sType$Default()
 				.dstSet(rtSets[slot])
@@ -832,7 +863,8 @@ public final class LuminaPostPipeline {
 
 	private static void clearNeutral(VkCommandBuffer cmd, MemoryStack stack, ManagedImage img) {
 		VkClearColorValue clearVal = VkClearColorValue.calloc(stack);
-		clearVal.float32(0, 1.0f).float32(1, 1.0f).float32(2, 1.0f).float32(3, 1.0f);
+		// Zero distance marks an invalid history sample and bypasses RT compositing.
+		clearVal.float32(3, 0.0f);
 		VkImageSubresourceRange.Buffer range = VkImageSubresourceRange.calloc(1, stack)
 			.aspectMask(VK10.VK_IMAGE_ASPECT_COLOR_BIT)
 			.baseMipLevel(0)
@@ -1065,6 +1097,7 @@ public final class LuminaPostPipeline {
 
 	private static void destroyImages() {
 		motionVectorsImage = destroyImage(motionVectorsImage);
+		skyLut = destroyImage(skyLut);
 		rtLightImages[0] = destroyImage(rtLightImages[0]);
 		rtLightImages[1] = destroyImage(rtLightImages[1]);
 		bloomBrightImage = destroyImage(bloomBrightImage);

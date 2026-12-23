@@ -173,6 +173,30 @@ bool traceAlphaAwareRay(rayQueryEXT rq, bool skipTranslucent) {
     return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
 }
 
+bool traceReflectionRay(rayQueryEXT rq, bool hitFluid) {
+    while (rayQueryProceedEXT(rq)) {
+        if (rayQueryGetIntersectionTypeEXT(rq, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            int instIdx = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false);
+            int primId = rayQueryGetIntersectionPrimitiveIndexEXT(rq, false);
+            QuadAttrBuffer attrs = QuadAttrBuffer(uInstanceAttrs.quadAttrAddrs[instIdx]);
+            uint type = (floatBitsToUint(attrs.data[(primId >> 1) * 3 + 2].w) >> 28u) & 7u;
+            if (type == MAT_SOLID || (hitFluid && type == MAT_FLUID)) {
+                rayQueryConfirmIntersectionEXT(rq);
+                continue;
+            }
+            if (type != MAT_CUTOUT) {
+                continue;
+            }
+            vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+            HitMaterial m = sampleHitMaterial(instIdx, primId, bary, 0.0);
+            if (m.alpha > 0.5) {
+                rayQueryConfirmIntersectionEXT(rq);
+            }
+        }
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+}
+
 HitMaterial committed(rayQueryEXT q, float mip) {
     return sampleHitMaterial(rayQueryGetIntersectionInstanceCustomIndexEXT(q,true),
         rayQueryGetIntersectionPrimitiveIndexEXT(q,true),rayQueryGetIntersectionBarycentricsEXT(q,true),mip);
@@ -286,6 +310,13 @@ vec3 illumination(vec3 p, vec3 n, float day) {
 
 vec3 shadeRadianceHit(HitMaterial h, vec3 hitPos, vec3 dir, float day, bool castShadow) {
     vec3 hitN = dot(dir, h.normal) > 0.0 ? -h.normal : h.normal;
+    if (h.matType == MAT_FLUID && h.id == 10) {
+        float hitSky = pow(clamp(h.sky, 0.0, 1.0), 1.35);
+        vec3 waterBase = vec3(0.015, 0.09, 0.13) * mix(0.04, 1.0, day * hitSky);
+        vec3 skyRefl = mix(vec3(0.004, 0.005, 0.008), renderSky(reflect(dir, hitN), true), smoothstep(0.05, 0.45, h.sky));
+        float wf = 0.06 + 0.94 * pow(1.0 - clamp(dot(hitN, -dir), 0.0, 1.0), 5.0);
+        return mix(waterBase, skyRefl, min(1.0, wf + 0.12 * hitSky));
+    }
     vec3 hitOrigin = hitPos + hitN * 0.025;
     float hitSky = pow(clamp(h.sky, 0.0, 1.0), 1.35);
     float hitDay = day * hitSky;
@@ -294,15 +325,29 @@ vec3 shadeRadianceHit(HitMaterial h, vec3 hitPos, vec3 dir, float day, bool cast
         direct = 0.0;
     }
     vec3 light = illumination(hitOrigin, hitN, hitDay);
-    return h.albedo * (mix(0.008, 0.34, hitDay) + direct + light + 2.5 * h.emission);
+    vec3 sunCol = mix(vec3(1.0, 0.52, 0.25), vec3(1.05, 0.98, 0.90), smoothstep(0.05, 0.45, uFrame.sunDirAndRain.y));
+    vec3 amb = uFrame.cameraAndPhase.w == -4.0
+        ? vec3(0.30, 0.15, 0.11)
+        : uFrame.cameraAndPhase.w == -3.0
+            ? vec3(0.18, 0.16, 0.24)
+            : mix(vec3(0.008, 0.011, 0.018), vec3(0.28, 0.35, 0.46), hitDay);
+    vec3 col = h.albedo * (amb + sunCol * (direct * 1.35) + light + 2.5 * h.emission);
+    if (h.id == 30 && (uFrame.cameraAndPhase.w >= 0.0 || uFrame.cameraAndPhase.w == -2.0)) {
+        vec3 mSky = mix(vec3(0.004, 0.005, 0.008), renderSky(reflect(dir, hitN), true), smoothstep(0.05, 0.45, h.sky));
+        col = mix(col, mSky * clamp(sqrt(h.albedo), 0.25, 1.0), 0.38 * hitSky);
+    }
+    return col;
 }
 
-vec3 radianceEx(vec3 start, vec3 dir, float day, float rough, float tMin, bool castShadow, float skyMask) {
+vec3 radianceEx(vec3 start, vec3 dir, float day, float rough, float tMin, bool castShadow, float skyMask, bool hitFluid) {
     rayQueryEXT q;
     rayQueryInitializeEXT(q, uTLAS, 0u, 0xff, start, tMin, dir, 112.0);
-    if (!traceAlphaAwareRay(q, true)) {
+    if (!traceReflectionRay(q, hitFluid)) {
+        if (uFrame.cameraAndPhase.w == -4.0) {
+            return vec3(0.16, 0.045, 0.03);
+        }
         if (uFrame.cameraAndPhase.w < 0.0 && uFrame.cameraAndPhase.w != -2.0) {
-            return vec3(0.04, 0.02, 0.045);
+            return vec3(0.04, 0.02, 0.05);
         }
         float skyVis = smoothstep(0.05, 0.45, skyMask);
         return mix(vec3(0.004, 0.005, 0.008), renderSky(dir, true), skyVis);
@@ -312,8 +357,12 @@ vec3 radianceEx(vec3 start, vec3 dir, float day, float rough, float tMin, bool c
     return shadeRadianceHit(h, hitPos, dir, day, castShadow);
 }
 
+vec3 radianceEx(vec3 start, vec3 dir, float day, float rough, float tMin, bool castShadow, float skyMask) {
+    return radianceEx(start, dir, day, rough, tMin, castShadow, skyMask, false);
+}
+
 vec3 radiance(vec3 start, vec3 dir, float day, float rough) {
-    return radianceEx(start, dir, day, rough, 0.002, false, 1.0);
+    return radianceEx(start, dir, day, rough, 0.002, false, 1.0, false);
 }
 
 // Refract through a parallel slab without skipping solid/cutout terrain inside the slab.
@@ -730,9 +779,10 @@ void main() {
         if(glass || fluid || face.matType==MAT_SOLID)
             N=dot(face.normal,viewDir)>0. ? -face.normal : face.normal;
     }
+    vec3 geomN = N;
     vec3 origin = posRel + N * .024;
     int id=matched || glass ? face.id : 0;
-    float gloss=id==30 ? .94 : id==31 || id==34 ? .86 : id==32 ? .64 : id==33 ? .9 : id==35 ? .4 : .12;
+    float gloss=id==30 ? (matched && face.matType == MAT_CUTOUT ? .78 : .94) : id==31 || id==34 ? .86 : id==32 ? .64 : id==33 ? .9 : id==35 ? .4 : .12;
     float metal=id==30 ? 1. : 0.;
     float f0=id==31 ? .14 : .045;
     float aoMap=1., glow=0.;
@@ -893,38 +943,59 @@ void main() {
     }
     float rainHere = weatherRain();
     float wet = 0.0;
-    if (overworld && rainHere > 0.01 && N.y > 0.72) {
+    float ringGlint = 0.0;
+    if (overworld && rainHere > 0.01 && geomN.y > 0.72) {
         float skyOpen = matched ? smoothstep(0.65, 0.95, face.sky) : 1.0;
         if (skyOpen > 0.01 && !rainBlocked(origin, 64.0)) {
-            wet = rainHere * smoothstep(0.72, 0.96, N.y) * skyOpen;
+            wet = rainHere * smoothstep(0.72, 0.96, geomN.y) * skyOpen;
         }
     }
     if (wet > 0.01) {
         vec3 wp = posRel + uFrame.cameraAndPhase.xyz;
         float pNoise = 0.68 * skyNoise(wp * 0.38) + 0.32 * skyNoise(wp * 1.15);
         float puddle = smoothstep(0.46, 0.66, pNoise) * wet;
+        float wetFilm = max(puddle, wet * smoothstep(0.45, 0.90, gloss) * 0.55);
         gloss = mix(gloss, max(gloss, 0.42), wet * 0.65);
-        gloss = mix(gloss, 0.88, puddle);
+        gloss = mix(gloss, max(gloss, 0.88), puddle);
         lit *= 1.0 - 0.14 * wet - 0.12 * puddle;
         if (dist < 28.0) {
             float rFade = 1.0 - smoothstep(14.0, 28.0, dist);
             vec2 rip = rainRippleGrad(wp.xz, uFrame.cameraDeltaAndTime.w) * wet * rFade;
-            N = normalize(N + vec3(-rip.x, 0.0, -rip.y) * (0.08 + 0.36 * puddle));
-            float ringGlint = clamp(length(rip) * 0.95, 0.0, 1.0) * (0.22 + 0.78 * puddle) * rFade;
-            vec3 glintCol = mix(vec3(0.08, 0.10, 0.14), vec3(0.55, 0.62, 0.70), sunDay);
-            lit += glintCol * ringGlint * 0.20;
+            N = normalize(N + vec3(-rip.x, 0.0, -rip.y) * (0.08 + 0.36 * wetFilm));
+            ringGlint = clamp(length(rip) * 0.95, 0.0, 1.0) * (0.22 + 0.78 * wetFilm) * rFade;
         }
     }
     if (gloss > 0.34 && dist < 96.0) {
         float rough = sq(1.0 - gloss);
+        float reflRough = mix(rough, rough * 0.65, metal);
         vec3 r = reflect(viewDir, N);
-        vec3 refl = buildOrthonormalDirection(r, n0 * rough * rough, n1);
-        vec3 F = mix(vec3(f0), clamp(sqrt(albedo), 0.12, 1.0), metal);
-        F = mix(F, vec3(1.0), pow(1.0 - clamp(dot(N, -viewDir), 0.0, 1.0), 5.0));
-        vec3 reflected = radianceEx(origin, refl, sunDay, rough, 0.002, false, matched ? face.sky : 1.0);
-        float spec = pow(max(dot(r, lightDir), 0.0), mix(12.0, 450.0, gloss)) * shadow * sunDay;
+        r = normalize(r + geomN * max(0.0, 0.02 - dot(r, geomN)));
+        vec3 refl = buildOrthonormalDirection(r, n0 * reflRough * reflRough, n1);
+        refl = normalize(refl + geomN * max(0.0, 0.005 - dot(refl, geomN)));
+        float ndv = clamp(dot(N, -viewDir), 0.0, 1.0);
+        float fresnelPow = pow(1.0 - ndv, 5.0);
+        float F_diel = mix(f0, 1.0, fresnelPow);
+        float albPeak = max(albedo.r, max(albedo.g, albedo.b));
+        float darkLift = (1.0 - smoothstep(0.15, 0.55, albPeak)) * 0.24;
+        vec3 metalF0 = clamp((albedo * 0.55 + sqrt(max(albedo, vec3(0.0))) * 0.45) * 0.92 + 0.08 + darkLift, 0.12, 0.98);
+        vec3 F_metal = mix(metalF0, vec3(1.0), fresnelPow);
+        bool traceShadow = metal > 0.5 || gloss > 0.75;
+        vec3 reflected = radianceEx(origin, refl, sunDay, reflRough, 0.002, traceShadow, matched ? face.sky : 1.0, !underwater);
+        vec3 specLight = lunar ? vec3(0.70, 0.85, 1.15) * mix(0.35, 1.0, fullness) * moon : sunColor * sunDay;
+        float spec = pow(max(dot(r, lightDir), 0.0), mix(12.0, 450.0, gloss)) * shadow * (1.0 - weatherOvercast());
+        vec3 reflSpec = reflected + specLight * spec * 2.0;
         float glossMask = smoothstep(0.34, 0.62, gloss);
-        lit = mix(lit, reflected + sunColor * spec * 2.0, F * gloss * gloss * glossMask);
+        vec3 dielLit = mix(lit, reflSpec, F_diel * gloss * gloss * glossMask);
+        float metalRefl = clamp(pow(gloss, 1.35) * smoothstep(0.32, 0.54, gloss), 0.0, 0.90);
+        metalRefl = mix(metalRefl, 0.94, fresnelPow * 0.65);
+        vec3 metalLit = lit * (1.0 - metalRefl) + reflSpec * F_metal * metalRefl;
+        lit = mix(dielLit, metalLit, metal);
+    }
+    if (ringGlint > 0.001) {
+        vec3 glintCol = mix(vec3(0.08, 0.10, 0.14), vec3(0.55, 0.62, 0.70), sunDay);
+        float surfLuma = dot(lit, vec3(0.2126, 0.7152, 0.0722));
+        float glintGain = 0.20 + 0.55 * min(surfLuma, 0.8);
+        lit += glintCol * ringGlint * glintGain;
     }
     }
     if (overworld && strength > 0.03)
